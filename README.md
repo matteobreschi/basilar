@@ -1,4 +1,7 @@
-![BASILAR logo](https://raw.githubusercontent.com/matteobreschi/basilar/main/docs/basilar_logo.png)
+<p align="center">
+  <img src="https://raw.githubusercontent.com/matteobreschi/basilar/main/docs/basilar_logo.png"
+       alt="BASILAR overview" width="330">
+</p>
 
 # BASILAR
 
