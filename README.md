@@ -1,6 +1,7 @@
 <p align="center">
   <img src="docs/basilar_logo.png" alt="BASILAR logo" width="260">
 </p>
+![BASILAR overview](https://raw.githubusercontent.com/matteobreschi/basilar/main/docs/assets/basilar_overview.png)
 
 # BASILAR
 
