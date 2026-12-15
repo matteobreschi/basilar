@@ -1,0 +1,1599 @@
+from abc import ABC, abstractmethod
+import itertools
+import math
+import warnings
+import numpy as np
+from scipy.special import logsumexp, roots_legendre
+from scipy.stats import qmc
+
+
+def _log_cosh(r):
+    """Overflow-safe computation of log(cosh(r)) for any real r."""
+    r = abs(float(r))
+    return r + np.log1p(np.exp(-2.0 * r)) - np.log(2.0)
+
+
+def _clenshaw_curtis_1d(level):
+    """
+    Nested 1D Clenshaw-Curtis nodes and weights on [0, 1] for level >= 1.
+    Level 1 has 1 midpoint; level l >= 2 has 2^(l - 1) + 1 Chebyshev extrema.
+    """
+    if level <= 1:
+        return np.array([0.5], dtype=float), np.array([1.0], dtype=float)
+    n = 2 ** (level - 1)
+    j = np.arange(n + 1, dtype=float)
+    nodes = 0.5 * (1.0 - np.cos(np.pi * j / n))
+    theta = np.pi * j / n
+    w = np.zeros(n + 1, dtype=float)
+    v = np.ones(n - 1, dtype=float)
+    for k in range(1, n // 2 + 1):
+        b = 1.0 if 2 * k == n else 2.0
+        v -= b * np.cos(2.0 * k * theta[1:-1]) / (4.0 * k * k - 1.0)
+    w[0] = 1.0 / (n * n - 1.0) if n % 2 == 0 else 1.0 / (n * n)
+    w[n] = w[0]
+    w[1:-1] = 2.0 * v / n
+    return nodes, 0.5 * w
+
+
+def _build_smolyak_grid(dimension, level):
+    """
+    Build an isotropic Smolyak sparse grid on [0, 1]^d at accuracy level >= 1
+    using nested 1D Clenshaw-Curtis rules.
+    """
+    d = int(dimension)
+    level = max(1, int(level))
+    if d == 1:
+        nodes_1d, wts_1d = _clenshaw_curtis_1d(level)
+        return nodes_1d[:, np.newaxis], wts_1d
+
+    q_min = max(d, level)
+    q_max = d + level - 1
+    rules = {lvl: _clenshaw_curtis_1d(lvl) for lvl in range(1, level + 1)}
+    point_weights = {}
+
+    def _gen_indices(dim_left, sum_min, sum_max):
+        if dim_left == 1:
+            for v in range(max(1, sum_min), min(level, sum_max) + 1):
+                yield (v,)
+            return
+        upper = min(level, sum_max - (dim_left - 1))
+        for v in range(1, upper + 1):
+            for rest in _gen_indices(dim_left - 1, sum_min - v, sum_max - v):
+                yield (v,) + rest
+
+    for idx in _gen_indices(d, q_min, q_max):
+        s = sum(idx)
+        coef = ((-1) ** (q_max - s)) * math.comb(d - 1, q_max - s)
+        if coef == 0:
+            continue
+        grids_1d = [rules[lvl][0] for lvl in idx]
+        wts_1d = [rules[lvl][1] for lvl in idx]
+        for pt_tuple, wt_tuple in zip(
+            itertools.product(*grids_1d), itertools.product(*wts_1d)
+        ):
+            key = tuple(np.round(pt_tuple, 14))
+            point_weights[key] = point_weights.get(key, 0.0) + coef * math.prod(
+                wt_tuple
+            )
+
+    pts = []
+    wts = []
+    for k, w in point_weights.items():
+        if abs(w) > 1e-15:
+            pts.append(k)
+            wts.append(w)
+    return np.array(pts, dtype=float), np.array(wts, dtype=float)
+
+
+class BaseSurrogate(ABC):
+    """
+    Abstract interface for surrogate log-density models on [0, 1]^N.
+    """
+
+    supports_basis_expansion = False
+    is_normalized_density = False
+
+    @abstractmethod
+    def evaluate(self, u, pool=None):
+        """Evaluate the surrogate log-density at points u."""
+
+    @abstractmethod
+    def gradient(self, u, pool=None):
+        """Evaluate the gradient of the surrogate log-density at points u."""
+
+    @abstractmethod
+    def fit_initial(self, u_points, target_vals, pool=None):
+        """Perform initial k=0 surrogate fit on uniform points."""
+
+    @abstractmethod
+    def fit_step(self, u_points, target_vals, weights=None, pool=None, **kwargs):
+        """Update the surrogate during adaptation iteration k >= 1."""
+
+    @abstractmethod
+    def compute_log_evidence(self, method="auto", **kwargs):
+        """Estimate surrogate log-evidence log(Z_tilde)."""
+
+    @abstractmethod
+    def get_snapshot(self):
+        """Return a picklable snapshot for worker processes."""
+
+    def compute_evidence(self, method="auto", **kwargs):
+        """Compute the surrogate evidence Z = exp(compute_log_evidence(...))."""
+        return float(np.exp(self.compute_log_evidence(method=method, **kwargs)))
+
+
+class Surrogate(BaseSurrogate):
+    """
+    Surrogate model for target log-density reconstruction on [0, 1]^N
+    using an orthogonal basis projection.
+    """
+
+    supports_basis_expansion = True
+    is_normalized_density = False
+
+    def __init__(self, basis):
+        """
+        Initialize the Surrogate model.
+
+        Parameters:
+            basis (OrthonormalBasis): The orthonormal basis function object.
+        """
+        self.basis = basis
+        self.dimension = basis.dimension
+        self.J = len(basis.multi_indices)
+        self.alpha = np.zeros(self.J, dtype=float)
+
+    def fit_initial(self, u_points, target_vals, pool=None):
+        """Initial k=0 L2 projection onto the basis."""
+        return self.project(u_points, target_vals, pool=pool)
+
+    def fit_step(
+        self,
+        u_points,
+        target_vals,
+        weights=None,
+        pool=None,
+        fit_method="ridge",
+        lmbda=1e-6,
+        **lasso_kwargs,
+    ):
+        """Update basis coefficients via Ridge or LASSO/Elastic-Net."""
+        if str(fit_method).lower() == "ridge":
+            return self.fit_ridge(
+                u_points, target_vals, lmbda=lmbda, weights=weights, pool=pool
+            )
+        return self.fit_lasso(
+            u_points,
+            target_vals,
+            lmbda_l2=lmbda,
+            weights=weights,
+            pool=pool,
+            **lasso_kwargs,
+        )
+
+    def get_snapshot(self):
+        """Return `(basis, alpha)` snapshot for worker processes."""
+        return (self.basis, self.alpha)
+
+    def expand_basis(self, degree_increment=1):
+        from .basis import SimplexLinearBasis
+        from .subspace import ActiveSubspaceBasis
+
+        if isinstance(self.basis, SimplexLinearBasis):
+            raise TypeError(
+                "SimplexLinearBasis does not support degree-based expansion; "
+                "use add_node()/add_nodes() and update_basis() instead."
+            )
+
+        if isinstance(self.basis, ActiveSubspaceBasis):
+            old_sub = self.basis.sub_basis
+            new_sub_deg = old_sub.max_degree + degree_increment
+            sub_kwargs = {
+                "dimension": old_sub.dimension,
+                "max_degree": new_sub_deg,
+                "index_type": old_sub.index_type,
+            }
+            if old_sub.index_type == "hyperbolic_cross":
+                sub_kwargs.update(
+                    {
+                        "q_norm": old_sub.q_norm,
+                        "anisotropy_weights": old_sub.anisotropy_weights,
+                        "max_interaction": old_sub.max_interaction,
+                        "max_terms": old_sub.max_terms,
+                    }
+                )
+            new_sub = old_sub.__class__(**sub_kwargs)
+            new_basis = ActiveSubspaceBasis(
+                dimension=self.dimension,
+                projection_matrix=self.basis.W1,
+                sub_basis=new_sub,
+                coord_map=self.basis.coord_map,
+                center=self.basis.center,
+                scale=self.basis.scale,
+                additive_residual=self.basis.additive_residual,
+                residual_degree=self.basis.residual_degree,
+                residual_basis_cls=self.basis.residual_basis_cls,
+            )
+
+            old_sub_dict = {
+                tuple(idx): coef
+                for idx, coef in zip(
+                    old_sub.multi_indices, self.alpha[: self.basis.J_sub]
+                )
+            }
+            new_alpha = np.zeros(len(new_basis.multi_indices), dtype=float)
+            for i, idx in enumerate(new_sub.multi_indices):
+                t = tuple(idx)
+                if t in old_sub_dict:
+                    new_alpha[i] = old_sub_dict[t]
+            if new_basis.J_res > 0 and self.basis.J_res > 0:
+                new_alpha[new_basis.J_sub :] = self.alpha[self.basis.J_sub :]
+
+            self.basis = new_basis
+            self.dimension = new_basis.dimension
+            self.J = len(new_basis.multi_indices)
+            if hasattr(self, "_interaction_tensor_cached"):
+                delattr(self, "_interaction_tensor_cached")
+            self.alpha = new_alpha
+            return
+
+        if getattr(self.basis, "index_type", None) == "custom":
+            raise TypeError(
+                "Custom multi-index basis does not support uniform degree expansion; "
+                "use expand_basis_adaptive() or update_basis() instead."
+            )
+
+        old_max_deg = self.basis.max_degree
+        new_max_deg = old_max_deg + degree_increment
+
+        basis_kwargs = {
+            "dimension": self.dimension,
+            "max_degree": new_max_deg,
+            "index_type": self.basis.index_type,
+        }
+        if self.basis.index_type == "hyperbolic_cross":
+            basis_kwargs.update(
+                {
+                    "q_norm": getattr(self.basis, "q_norm", 0.5),
+                    "anisotropy_weights": getattr(
+                        self.basis, "anisotropy_weights", None
+                    ),
+                    "max_interaction": getattr(self.basis, "max_interaction", None),
+                    "max_terms": getattr(self.basis, "max_terms", None),
+                }
+            )
+
+        new_basis = self.basis.__class__(**basis_kwargs)
+        self.update_basis(new_basis)
+
+    def update_basis(self, new_basis):
+        """
+        Update the basis and map the existing coefficients alpha to the new multi-indices.
+        Newly introduced terms are initialized to zero.
+
+        Parameters:
+            new_basis (OrthonormalBasis): The new basis function object.
+        """
+        old_dict = {
+            tuple(idx): coef for idx, coef in zip(self.basis.multi_indices, self.alpha)
+        }
+
+        self.basis = new_basis
+        self.dimension = new_basis.dimension
+        self.J = len(new_basis.multi_indices)
+
+        # Invalidate cached interaction tensor
+        if hasattr(self, "_interaction_tensor_cached"):
+            delattr(self, "_interaction_tensor_cached")
+
+        new_alpha = np.zeros(self.J, dtype=float)
+        for i, idx in enumerate(new_basis.multi_indices):
+            idx_tuple = tuple(idx)
+            if idx_tuple in old_dict:
+                new_alpha[i] = old_dict[idx_tuple]
+
+        self.alpha = new_alpha
+
+    def fit_mcmc(self, u_samples, target_vals, pool=None):
+        """
+        Estimate coefficients using direct MCMC/Monte Carlo integration on samples.
+
+        alpha_i = (1 / N) * sum_{m=1}^N target_vals_m * Phi_i(u_m)
+
+        Parameters:
+            u_samples (array-like): Samples in [0, 1]^N of shape (M, N).
+            target_vals (array-like): Exact target values of shape (M,).
+            pool (multiprocessing.Pool, optional): Pre-existing pool for parallel evaluation.
+
+        Returns:
+            numpy.ndarray: The updated coefficients alpha.
+        """
+        u_samples = np.asarray(u_samples, dtype=float)
+        target_vals = np.asarray(target_vals, dtype=float)
+
+        M, N = u_samples.shape
+        if N != self.dimension:
+            raise ValueError(
+                f"Points dimension {N} does not match surrogate dimension {self.dimension}."
+            )
+        if len(target_vals) != M:
+            raise ValueError("Size of target_vals must match the number of points.")
+
+        Phi = self.basis.evaluate(u_samples, pool=pool)  # Shape (M, J)
+        rhs = np.mean(target_vals[:, np.newaxis] * Phi, axis=0)
+        G = self.basis.get_gram_matrix()
+        self.alpha = np.linalg.solve(G, rhs)
+        return self.alpha
+
+    def project(self, u_points, target_vals, pool=None):
+        """
+        Project the target log-density onto the orthogonal basis functions
+        using Monte Carlo integration (suitable for initial uniform points).
+
+        Stores the computed coefficients in `self.alpha`.
+
+        Parameters:
+            u_points (array-like): Uniformly distributed points in [0, 1]^N of shape (M, N).
+            target_vals (array-like): Exact target values of shape (M,).
+            pool (multiprocessing.Pool, optional): Pre-existing pool for parallel evaluation.
+
+        Returns:
+            numpy.ndarray: The updated coefficients alpha.
+        """
+        return self.fit_mcmc(u_points, target_vals, pool=pool)
+
+    def compute_interaction_tensor(self):
+        r"""
+        Compute the 3D interaction tensor T_ijk = \int \Phi_i \Phi_j \Phi_k du
+        exactly, by exploiting 1D factorization and basis-specific exact quadrature.
+
+        Returns:
+            numpy.ndarray: Tensor of shape (J, J, J) where J is the number of basis functions.
+        """
+        if hasattr(self, "_interaction_tensor_cached"):
+            return self._interaction_tensor_cached
+
+        p = self.basis.max_degree
+        nodes, weights = self.basis._get_exact_1d_quadrature()
+
+        # 1. Compute 1D tensor t_abc for a,b,c in 0...max_degree
+        t_1d = np.zeros((p + 1, p + 1, p + 1))
+        # Pre-evaluate basis functions at quadrature nodes for speed
+        phi_vals = np.zeros((p + 1, len(nodes)))
+        for a in range(p + 1):
+            val, _ = self.basis.eval_1d(nodes, a)
+            phi_vals[a] = val
+
+        for a in range(p + 1):
+            for b in range(p + 1):
+                for c in range(p + 1):
+                    t_1d[a, b, c] = np.sum(
+                        weights * phi_vals[a] * phi_vals[b] * phi_vals[c]
+                    )
+
+        # Clean numerical noise
+        t_1d[np.abs(t_1d) < 1e-12] = 0.0
+
+        # 2. Build ND tensor T_IJK
+        J = len(self.basis.multi_indices)
+        if self.dimension == 1:
+            indices = np.array(self.basis.multi_indices)[:, 0]
+            T_nd = t_1d[
+                indices[:, None, None], indices[None, :, None], indices[None, None, :]
+            ]
+        else:
+            T_nd = np.ones((J, J, J), dtype=float)
+            indices = np.array(self.basis.multi_indices)
+            for d in range(self.dimension):
+                idx_d = indices[:, d]
+                T_nd *= t_1d[
+                    idx_d[:, None, None], idx_d[None, :, None], idx_d[None, None, :]
+                ]
+
+        self._interaction_tensor_cached = T_nd
+        return T_nd
+
+    def evaluate(self, u, pool=None):
+        """
+        Evaluate the surrogate log-density at points u.
+
+        Parameters:
+            u (array-like): Input coordinates of shape (M, N) or (N,).
+            pool (multiprocessing.Pool, optional): Pre-existing pool for parallel evaluation.
+
+        Returns:
+            numpy.ndarray: Reconstructed log-density of shape (M,) or scalar.
+        """
+        u = np.asarray(u, dtype=float)
+        single_point = u.ndim == 1
+
+        Phi = self.basis.evaluate(u, pool=pool)
+        res = np.dot(Phi, self.alpha)
+
+        if single_point:
+            return float(res)
+        return res
+
+    def gradient(self, u, pool=None):
+        """
+        Evaluate the analytical gradient of the surrogate log-density at points u.
+
+        Parameters:
+            u (array-like): Input coordinates of shape (M, N) or (N,).
+            pool (multiprocessing.Pool, optional): Pre-existing pool for parallel evaluation.
+
+        Returns:
+            numpy.ndarray: Gradient of shape (M, N) or (N,).
+        """
+        u = np.asarray(u, dtype=float)
+        if hasattr(self.basis, "contract_gradient"):
+            return self.basis.contract_gradient(u, self.alpha, pool=pool)
+
+        single_point = u.ndim == 1
+        GradPhi = self.basis.gradient(u, pool=pool)  # Shape (M, J, N) or (J, N)
+
+        if single_point:
+            res = np.dot(self.alpha, GradPhi)
+        else:
+            res = np.einsum("j,mjn->mn", self.alpha, GradPhi)
+
+        return res
+
+    def fit_ridge(self, u_points, target_vals, lmbda=1e-6, weights=None, pool=None):
+        """
+        Fit the surrogate coefficients using discrete Ridge regression,
+        optionally with importance weights to correct for non-uniform sampling.
+
+        When samples come from MCMC targeting p(u) ∝ exp(L(u)), pass
+        weights w_m ∝ exp(-y_m) to project onto the uniform Lebesgue measure,
+        restoring the orthonormality of the basis.
+
+        Solves: (Φ^T W Φ + λI) α = Φ^T W y
+
+        Parameters:
+            u_points (array-like): Points in [0, 1]^N of shape (M, N).
+            target_vals (array-like): Exact target values of shape (M,).
+            lmbda (float): Ridge regularization parameter.
+            weights (array-like, optional): Importance weights of shape (M,).
+                                            If None, all weights are equal (uniform sampling).
+            pool (multiprocessing.Pool, optional): Pre-existing pool for parallel evaluation.
+
+        Returns:
+            numpy.ndarray: The updated coefficients alpha.
+        """
+        u_points = np.asarray(u_points, dtype=float)
+        target_vals = np.asarray(target_vals, dtype=float)
+
+        M, N = u_points.shape
+        if N != self.dimension:
+            raise ValueError(
+                f"Points dimension {N} does not match surrogate dimension {self.dimension}."
+            )
+        if len(target_vals) != M:
+            raise ValueError("Size of target_vals must match the number of points.")
+
+        Phi = self.basis.evaluate(u_points, pool=pool)  # Shape (M, J)
+        G = self.basis.get_gram_matrix()
+
+        if weights is not None:
+            w = np.asarray(weights, dtype=float)
+            if len(w) != M:
+                raise ValueError("Size of weights must match the number of points.")
+            # Weighted normal equations: (Phi^T W Phi + lambda G) alpha = Phi^T W y
+            WPhi = w[:, np.newaxis] * Phi  # (M, J) — each row scaled by w_m
+            lhs = np.matmul(Phi.T, WPhi) + lmbda * G
+            rhs = np.matmul(WPhi.T, target_vals)
+        else:
+            # Unweighted: (Phi^T Phi + lambda G) alpha = Phi^T y
+            lhs = np.matmul(Phi.T, Phi) + lmbda * G
+            rhs = np.matmul(Phi.T, target_vals)
+
+        self.alpha = np.linalg.solve(lhs, rhs)
+        return self.alpha
+
+    def fit_lasso(
+        self,
+        u_points,
+        target_vals,
+        lmbda_l1=None,
+        lmbda_l2=1e-6,
+        weights=None,
+        selection="loo",
+        n_lambdas=20,
+        min_lambda_ratio=1e-4,
+        refit_ridge=True,
+        prune=False,
+        prune_tol=1e-8,
+        penalty_weights=None,
+        ebic_gamma=0.5,
+        pool=None,
+    ):
+        """
+        Fit sparse surrogate coefficients via L1 / Elastic-Net regularization with
+        optional automated path selection (LOO, EBIC, or k-fold CV), debiased Ridge
+        refitting on the active support, and optional basis pruning.
+
+        Parameters:
+            u_points (array-like): Points in [0, 1]^N of shape (M, N).
+            target_vals (array-like): Exact target values of shape (M,).
+            lmbda_l1 (float or sequence, optional): Explicit L1 strength(s); if None,
+                sweeps a log-spaced regularization path.
+            lmbda_l2 (float): Ridge penalty strength (used for Elastic-Net & refit).
+            weights (array-like, optional): Sample weights of shape (M,).
+            selection (str): Model selection criterion ('loo', 'ebic', or 'kfold').
+            n_lambdas (int): Number of grid points on automatic L1 path.
+            min_lambda_ratio (float): Ratio lambda_min / lambda_max for path.
+            refit_ridge (bool): Refit debiased Ridge on the selected active support.
+            prune (bool): If True, remove pruned zero terms from basilar.multi_indices.
+            prune_tol (float): Coefficient magnitude threshold for pruning.
+            penalty_weights (array-like, optional): Per-term L1 multipliers (J,).
+            ebic_gamma (float): EBIC sparsity penalty parameter in [0, 1].
+            pool (multiprocessing.Pool, optional): Pool for basis evaluation.
+
+        Returns:
+            numpy.ndarray: Fitted coefficients alpha.
+        """
+        from .sparse import lasso_path_select
+        from .subspace import ActiveSubspaceBasis
+
+        u_points = np.asarray(u_points, dtype=float)
+        target_vals = np.asarray(target_vals, dtype=float)
+        M, N = u_points.shape
+        if N != self.dimension:
+            raise ValueError(
+                f"Points dimension {N} does not match surrogate dimension {self.dimension}."
+            )
+        if len(target_vals) != M:
+            raise ValueError("Size of target_vals must match the number of points.")
+
+        Phi = self.basis.evaluate(u_points, pool=pool)
+        G = self.basis.get_gram_matrix()
+
+        unpen = np.zeros(self.J, dtype=bool)
+        if isinstance(self.basis, ActiveSubspaceBasis):
+            sub_idx = np.asarray(self.basis.sub_basis.multi_indices, dtype=int)
+            sub_zero = np.all(sub_idx == 0, axis=1)
+            unpen[: self.basis.J_sub] = sub_zero
+        elif getattr(self.basis, "_is_unit_constant_zero", False):
+            idx = np.asarray(self.basis.multi_indices, dtype=int)
+            unpen = np.all(idx == 0, axis=1)
+
+        alpha, info = lasso_path_select(
+            Phi,
+            target_vals,
+            G=G,
+            lmbda_l1=lmbda_l1,
+            lmbda_l2=lmbda_l2,
+            weights=weights,
+            selection=selection,
+            n_lambdas=n_lambdas,
+            min_lambda_ratio=min_lambda_ratio,
+            refit_ridge=refit_ridge,
+            penalty_weights=penalty_weights,
+            unpenalized_mask=unpen,
+            ebic_gamma=ebic_gamma,
+        )
+        self.alpha = alpha
+        self.last_sparse_info = info
+
+        if prune and getattr(self.basis, "_is_unit_constant_zero", False):
+            self.prune_basis(tol=prune_tol)
+
+        return self.alpha
+
+    def prune_basis(self, tol=1e-8, max_terms=None, preserve_downward_closed=False):
+        """
+        Prune inactive multi-indices whose coefficients satisfy |alpha_j| <= tol
+        (always preserving the constant term (0, ..., 0) if present).
+
+        Returns:
+            numpy.ndarray: Updated coefficient vector alpha.
+        """
+        from .basis import SimplexLinearBasis
+        from .subspace import ActiveSubspaceBasis
+
+        if isinstance(self.basis, (SimplexLinearBasis, ActiveSubspaceBasis)):
+            raise TypeError(
+                f"prune_basis is only supported for multi-index bases, not {self.basis.__class__.__name__}."
+            )
+
+        indices = np.asarray(self.basis.multi_indices, dtype=int)
+        alpha = np.asarray(self.alpha, dtype=float)
+        zero_mask = np.all(indices == 0, axis=1)
+        keep_mask = (np.abs(alpha) > float(tol)) | zero_mask
+
+        if not np.any(keep_mask):
+            keep_mask[0] = True
+
+        kept_rows = np.flatnonzero(keep_mask)
+        if max_terms is not None and len(kept_rows) > int(max_terms):
+            cap = max(1, int(max_terms))
+            zero_rows = kept_rows[zero_mask[kept_rows]]
+            nz_rows = kept_rows[~zero_mask[kept_rows]]
+            nz_sorted = nz_rows[np.argsort(np.abs(alpha[nz_rows]))[::-1]]
+            rem = max(0, cap - len(zero_rows))
+            kept_rows = np.sort(np.concatenate([zero_rows, nz_sorted[:rem]]))
+
+        if preserve_downward_closed:
+            kept_set = {tuple(int(v) for v in indices[r]) for r in kept_rows}
+            queue = list(kept_set)
+            while queue:
+                cur = queue.pop()
+                for d in range(self.dimension):
+                    if cur[d] > 0:
+                        prev = list(cur)
+                        prev[d] -= 1
+                        prev_t = tuple(prev)
+                        if prev_t not in kept_set:
+                            kept_set.add(prev_t)
+                            queue.append(prev_t)
+            kept_indices = np.array(sorted(kept_set), dtype=int)
+        else:
+            kept_indices = indices[kept_rows]
+
+        new_basis = self.basis.__class__(
+            dimension=self.dimension,
+            multi_indices=kept_indices,
+        )
+        self.update_basis(new_basis)
+        return self.alpha
+
+    def expand_basis_adaptive(
+        self,
+        u_points,
+        residuals,
+        max_add=20,
+        max_degree=None,
+        max_interaction=2,
+        top_dims=12,
+        pool=None,
+    ):
+        """
+        Expand a multi-index basis adaptively by selecting up to `max_add`
+        high-correlation candidates from the downward-closed reduced margin.
+
+        Returns:
+            numpy.ndarray: Newly added multi-indices of shape (K, N).
+        """
+        from .basis import SimplexLinearBasis
+        from .sparse import select_adaptive_candidates
+        from .subspace import ActiveSubspaceBasis
+
+        if isinstance(self.basis, (SimplexLinearBasis, ActiveSubspaceBasis)):
+            raise TypeError(
+                f"expand_basis_adaptive requires a multi-index basis, not {self.basis.__class__.__name__}."
+            )
+
+        new_cands = select_adaptive_candidates(
+            self.basis,
+            self.alpha,
+            u_points,
+            residuals,
+            max_add=max_add,
+            max_degree=max_degree,
+            max_interaction=max_interaction,
+            top_dims=top_dims,
+            pool=pool,
+        )
+        if len(new_cands) == 0:
+            return new_cands
+
+        combined = np.vstack([self.basis.multi_indices, new_cands])
+        new_basis = self.basis.__class__(
+            dimension=self.dimension,
+            multi_indices=combined,
+        )
+        self.update_basis(new_basis)
+        return new_cands
+
+    def _compute_log_evidence_exact_simplex(self):
+        """
+        Exact closed-form log-evidence on [0, 1]^d for SimplexLinearBasis.
+
+        On each d-simplex Delta_s of volume V_s with vertex values y_0 <= ... <= y_d,
+        L_tilde(u) is affine in barycentric coordinates, so by the Hermite-Genocchi
+        divided-difference theorem and Van Loan's bidiagonal matrix-exponential identity:
+            int_{Delta_s} exp(L_tilde(u)) du = V_s * d! * exp[y_0, ..., y_d]
+                                            = V_s * d! * exp(y_d) * (expm(B))[0, d],
+        where B = diag(y_0 - y_d, ..., 0) + superdiag(1, ..., 1) has all non-positive
+        diagonal entries (completely immune to overflow and catastrophic cancellation).
+        """
+        d = self.dimension
+        simplices = self.basis.triangulation.simplices
+        transforms = self.basis.triangulation.transform
+        fact_d = float(math.factorial(d))
+        log_fact_d = math.lgamma(d + 1)
+
+        log_simplex_integrals = []
+        super_diag = np.diag(np.ones(d, dtype=float), k=1)
+
+        for s_idx in range(len(simplices)):
+            verts = simplices[s_idx]
+            c_mat = transforms[s_idx, :d, :d]
+            det_c = float(np.linalg.det(c_mat))
+            if abs(det_c) < 1e-14:
+                continue
+            log_vol = -log_fact_d - np.log(abs(det_c))
+
+            y_v = np.sort(self.alpha[verts])
+            y_max = float(y_v[-1])
+            spread = y_max - float(y_v[0])
+
+            if spread < 1e-10:
+                # 2nd-order exact cumulant expansion around vertex mean
+                y_mean = float(np.mean(y_v))
+                var_v = float(np.sum((y_v - y_mean) ** 2)) / ((d + 1.0) * (d + 2.0))
+                log_simplex_integrals.append(log_vol + y_mean + 0.5 * var_v)
+            else:
+                from scipy.linalg import expm
+
+                b_mat = np.diag(y_v - y_max) + super_diag
+                div_diff_scaled = float(expm(b_mat)[0, d])
+                val = max(fact_d * div_diff_scaled, 1e-300)
+                log_simplex_integrals.append(log_vol + y_max + np.log(val))
+
+        if not log_simplex_integrals:
+            return 0.0
+        return float(logsumexp(log_simplex_integrals))
+
+    def _compute_log_evidence_exact(self):
+        """
+        Exact closed-form log-evidence on [0, 1]^N for:
+          - SimplexLinearBasis in any dimension N >= 1
+          - 1D BSplineLinearBasis, HaarBasis, and WalshBasis.
+        """
+        from .basis import BSplineLinearBasis, HaarBasis, SimplexLinearBasis, WalshBasis
+
+        if isinstance(self.basis, SimplexLinearBasis):
+            return self._compute_log_evidence_exact_simplex()
+
+        if self.dimension == 1 and isinstance(
+            self.basis, (BSplineLinearBasis, HaarBasis, WalshBasis)
+        ):
+            return self._compute_log_evidence_exact_1d()
+
+        raise NotImplementedError(
+            f"Exact closed-form evidence is not implemented for "
+            f"{self.basis.__class__.__name__} in dimension {self.dimension}."
+        )
+
+    def _compute_log_evidence_exact_1d(self):
+        """
+        Exact closed-form log-evidence on [0, 1] for 1D piecewise-linear
+        (BSplineLinearBasis) and piecewise-constant (HaarBasis, WalshBasis) bases.
+        """
+        from .basis import BSplineLinearBasis, HaarBasis, WalshBasis
+
+        if isinstance(self.basis, BSplineLinearBasis):
+            p = self.basis.max_degree
+            if p == 0:
+                return float(self.alpha[0])
+
+            # Ensure nodal values are ordered by knot index 0..p
+            knot_indices = self.basis.multi_indices[:, 0]
+            order = np.argsort(knot_indices)
+            y = self.alpha[order]
+
+            h = 1.0 / p
+            log_h = np.log(h)
+            y0 = y[:-1]
+            y1 = y[1:]
+            diff = np.abs(y1 - y0)
+            m = np.maximum(y0, y1)
+
+            log_ints = np.empty(p, dtype=float)
+            small = diff < 1e-8
+            if np.any(small):
+                mid = 0.5 * (y0[small] + y1[small])
+                d_s = diff[small]
+                log_ints[small] = log_h + mid + np.log1p((d_s * d_s) / 24.0)
+            if np.any(~small):
+                d_l = diff[~small]
+                log_ints[~small] = (
+                    log_h + m[~small] + np.log(-np.expm1(-d_l)) - np.log(d_l)
+                )
+            return float(logsumexp(log_ints))
+
+        if isinstance(self.basis, (HaarBasis, WalshBasis)):
+            nodes, weights = self.basis._get_exact_1d_quadrature()
+            y = self.evaluate(nodes[:, np.newaxis])
+            return float(logsumexp(y + np.log(weights)))
+
+        raise NotImplementedError(
+            f"Exact 1D evidence is not implemented for {self.basis.__class__.__name__}."
+        )
+
+    def _compute_log_evidence_quadrature(self, n_quad=None):
+        """
+        Compute log-evidence log(int_{[0,1]^d} exp(L_tilde(u)) du) in log-space
+        using tensor-product quadrature on the unit hypercube [0, 1]^d.
+        """
+        from .basis import BSplineLinearBasis, HaarBasis, WalshBasis
+
+        d = self.dimension
+        p = self.basis.max_degree
+
+        if isinstance(self.basis, (HaarBasis, WalshBasis)):
+            nodes_1d, weights_1d = self.basis._get_exact_1d_quadrature()
+            if len(nodes_1d) ** d > 65536:
+                return self._compute_log_evidence_mc()
+        elif isinstance(self.basis, BSplineLinearBasis):
+            if p == 0:
+                return float(self.alpha[0])
+            # Composite 2-point Gauss-Legendre per knot interval respects C^0 kinks
+            n_sub = 2 if d >= 2 else 3
+            if (n_sub * p) ** d > 65536:
+                return self._compute_log_evidence_mc()
+            gl_nodes, gl_weights = roots_legendre(n_sub)
+            gl_nodes = 0.5 * (gl_nodes + 1.0)
+            gl_weights = 0.5 * gl_weights
+            h = 1.0 / p
+            starts = np.arange(p, dtype=float) * h
+            nodes_1d = (starts[:, None] + gl_nodes[None, :] * h).ravel()
+            weights_1d = np.tile(gl_weights * h, p)
+        else:
+            if n_quad is None:
+                if d == 1:
+                    n_quad = max(96, 4 * p + 16)
+                elif d == 2:
+                    n_quad = min(96, max(64, 2 * p + 16))
+                else:
+                    n_quad = min(32, max(20, p + 10))
+            gl_nodes, gl_weights = roots_legendre(n_quad)
+            nodes_1d = 0.5 * (gl_nodes + 1.0)
+            weights_1d = 0.5 * gl_weights
+
+        if d == 1:
+            y = self.evaluate(nodes_1d[:, np.newaxis])
+            return float(logsumexp(y + np.log(weights_1d)))
+
+        grids = np.meshgrid(*([nodes_1d] * d), indexing="ij")
+        pts = np.column_stack([g.ravel() for g in grids])
+
+        w_grids = np.meshgrid(*([weights_1d] * d), indexing="ij")
+        wts = np.ones(pts.shape[0], dtype=float)
+        for wg in w_grids:
+            wts *= wg.ravel()
+
+        y = self.evaluate(pts)
+        return float(logsumexp(y + np.log(wts)))
+
+    def _compute_log_evidence_sparse_grid(self, level=None):
+        """
+        Compute log-evidence on [0, 1]^d using an isotropic Smolyak sparse grid
+        built from nested Clenshaw-Curtis 1D rules, with overflow-safe signed
+        summation and automatic fallback to `laplace_mc` if concentrated peaks
+        cause non-positive signed cancellation.
+        """
+        d = self.dimension
+        p = self.basis.max_degree
+        if level is None:
+            if d <= 2:
+                level = min(7, max(5, p + 3))
+            elif d <= 4:
+                level = min(6, max(4, p + 2))
+            else:
+                level = min(5, max(3, p + 1))
+
+        pts, wts = _build_smolyak_grid(d, level)
+        y = self.evaluate(pts)
+        shift = float(np.max(y))
+        signed_sum = float(np.sum(wts * np.exp(y - shift)))
+        if signed_sum <= 1e-14 or not np.isfinite(signed_sum):
+            return self._compute_log_evidence_laplace_mc()
+        return float(shift + np.log(signed_sum))
+
+    def _build_laplace_mixture(self, n_probe=512):
+        """
+        Construct a deterministic Laplace-informed defensive Gaussian + Uniform
+        mixture proposal on R^d covering the surrogate modes inside [0, 1]^d.
+
+        Returns:
+            tuple: (modes_list, dynamic_range)
+                Each element of `modes_list` is (u_mode, chol_cov, inv_cov, logdet_cov, log_z_mode).
+        """
+        from scipy.optimize import minimize
+        from scipy.stats import qmc
+        from .basis import HaarBasis, WalshBasis
+
+        d = self.dimension
+        m_init = max(8, min(11, int(np.ceil(np.log2(max(256, n_probe))))))
+        pts_init = qmc.Sobol(d=d, scramble=False).random_base2(m=m_init)
+        y_init = self.evaluate(pts_init)
+        dyn_range = float(np.max(y_init) - np.percentile(y_init, 10))
+
+        if isinstance(self.basis, (HaarBasis, WalshBasis)):
+            return [], dyn_range
+
+        order = np.argsort(y_init)[::-1]
+        starts = []
+        min_sep_init = 0.15 * np.sqrt(d)
+        for idx in order:
+            cand = pts_init[idx]
+            if all(np.linalg.norm(cand - s) > min_sep_init for s in starts):
+                starts.append(cand)
+            if len(starts) >= 6:
+                break
+
+        modes = []
+        bounds = [(1e-6, 1.0 - 1e-6)] * d
+        merge_sep = 0.08 * np.sqrt(d)
+        for x0 in starts:
+            x0_clipped = np.clip(x0, 1e-6, 1.0 - 1e-6)
+            try:
+                res = minimize(
+                    lambda u: -float(self.evaluate(u)),
+                    x0_clipped,
+                    jac=lambda u: -np.asarray(self.gradient(u), dtype=float),
+                    method="L-BFGS-B",
+                    bounds=bounds,
+                    options={"maxiter": 60, "gtol": 1e-6},
+                )
+                u_opt = np.clip(res.x, 1e-6, 1.0 - 1e-6)
+            except Exception:
+                u_opt = x0_clipped
+            f_opt = float(self.evaluate(u_opt))
+
+            merged = False
+            for k_idx, (um, fm) in enumerate(modes):
+                if np.linalg.norm(u_opt - um) <= merge_sep:
+                    if f_opt > fm:
+                        modes[k_idx] = (u_opt, f_opt)
+                    merged = True
+                    break
+            if not merged:
+                modes.append((u_opt, f_opt))
+
+        if not modes:
+            return [], dyn_range
+
+        max_f = max(m[1] for m in modes)
+        modes = [(um, fm) for um, fm in modes if fm >= max_f - 25.0]
+
+        comps = []
+        eps = 1e-4
+        for um, fm in modes:
+            hess = np.zeros((d, d), dtype=float)
+            g0 = np.asarray(self.gradient(um), dtype=float)
+            for j in range(d):
+                step = eps if um[j] + eps < 1.0 - 1e-7 else -eps
+                u_pert = um.copy()
+                u_pert[j] += step
+                gj = np.asarray(self.gradient(u_pert), dtype=float)
+                hess[:, j] = -(gj - g0) / step
+            hess = 0.5 * (hess + hess.T)
+            eigvals, eigvecs = np.linalg.eigh(hess)
+            eigvals_pos = np.clip(eigvals, 4.0, 1e6)
+            # Inflate covariance by 1.5x for heavier proposal tails around the mode
+            cov = 1.5 * ((eigvecs * (1.0 / eigvals_pos)) @ eigvecs.T)
+            l_chol = np.linalg.cholesky(cov)
+            logdet_cov = float(2.0 * np.sum(np.log(np.diag(l_chol))))
+            inv_cov = np.linalg.inv(cov)
+            log_z_gauss = float(fm + 0.5 * (d * np.log(2.0 * np.pi) + logdet_cov))
+            comps.append((um, l_chol, inv_cov, logdet_cov, log_z_gauss))
+
+        return comps, dyn_range
+
+    def _compute_log_evidence_laplace_mc(self, n_mc=8192, defensive_weight=0.15):
+        """
+        Mode-aware Laplace-preconditioned Quasi-Monte Carlo integration on [0, 1]^d.
+
+        Rewrites Z_tilde = int_{R^d} 1_{[0,1]^d}(u) exp(L_tilde(u)) du and draws
+        deterministic Sobol QMC samples from a normalized defensive mixture q(u)
+        combining multi-start Laplace Gaussian approximations at surrogate modes
+        with a Uniform([0, 1]^d) component of weight `defensive_weight`.
+
+        Because q(u) is normalized on R^d and q(u) >= defensive_weight > 0 on [0, 1]^d,
+        no truncated-Gaussian normalizing constants are needed and importance weights
+        are strictly bounded above while concentrating nodes directly in narrow modes.
+        """
+        from scipy.stats import norm, qmc
+
+        d = self.dimension
+        comps, _ = self._build_laplace_mixture(n_probe=min(1024, max(256, n_mc // 2)))
+        if not comps:
+            return self._compute_log_evidence_mc(n_mc=n_mc)
+
+        m_qmc = max(8, int(np.ceil(np.log2(max(256, n_mc)))))
+        u_sobol = qmc.Sobol(d=d, scramble=False).random_base2(m=m_qmc)
+        n_tot = len(u_sobol)
+
+        beta_unif = float(np.clip(defensive_weight, 0.02, 0.95))
+        n_unif = max(16, int(round(beta_unif * n_tot)))
+        rem = n_tot - n_unif
+        if rem <= 0:
+            return self._compute_log_evidence_mc(n_mc=n_mc)
+
+        log_wz = np.array([c[4] for c in comps], dtype=float)
+        rel_probs = np.exp(log_wz - logsumexp(log_wz))
+
+        pts_list = [u_sobol[:n_unif]]
+        comp_counts = []
+        cursor = 0
+        golden_shift = 0.6180339887498949
+        for idx_c, (um, l_chol, _, _, _) in enumerate(comps):
+            cnt = (
+                rem - cursor
+                if idx_c == len(comps) - 1
+                else int(round(rel_probs[idx_c] * rem))
+            )
+            cnt = max(0, min(cnt, rem - cursor))
+            comp_counts.append(cnt)
+            cursor += cnt
+            if cnt > 0:
+                u_shifted = (u_sobol[:cnt] + (idx_c + 1) * golden_shift) % 1.0
+                z_norm = norm.ppf(np.clip(u_shifted, 1e-7, 1.0 - 1e-7))
+                pts_list.append(um + z_norm @ l_chol.T)
+
+        pts_eval = np.vstack(pts_list)
+        n_eval = len(pts_eval)
+        in_domain = np.all((pts_eval >= 0.0) & (pts_eval <= 1.0), axis=1)
+        if not np.any(in_domain):
+            return self._compute_log_evidence_mc(n_mc=n_mc)
+
+        pts_in = pts_eval[in_domain]
+        w_unif = n_unif / float(n_eval)
+        log_q_terms = [np.full(len(pts_in), np.log(w_unif), dtype=float)]
+
+        for cnt, (um, _, inv_cov, logdet_cov, _) in zip(comp_counts, comps):
+            if cnt > 0:
+                w_c = cnt / float(n_eval)
+                diff = pts_in - um
+                quad = np.einsum("...i,ij,...j->...", diff, inv_cov, diff)
+                lp = np.log(w_c) - 0.5 * (d * np.log(2.0 * np.pi) + logdet_cov + quad)
+                log_q_terms.append(lp)
+
+        log_q = logsumexp(np.stack(log_q_terms, axis=0), axis=0)
+        y_in = self.evaluate(pts_in)
+        return float(logsumexp(y_in - log_q) - np.log(n_eval))
+
+    def _compute_log_evidence_additive(self, n_quad_1d=32):
+        """
+        Compute exact separable log-evidence on [0, 1]^d for additive orthonormal
+        surrogates L_tilde(u) = alpha_0 + sum_d f_d(u_d) by factorizing the integral
+        into d independent 1D Gauss-Legendre quadratures in log-space.
+        """
+        indices = np.asarray(self.basis.multi_indices, dtype=int)
+        alpha = np.asarray(self.alpha, dtype=float)
+
+        zero_mask = np.all(indices == 0, axis=1)
+        alpha_0 = float(np.sum(alpha[zero_mask]))
+        max_deg = int(np.max(indices)) if len(indices) > 0 else 0
+        if max_deg == 0:
+            return alpha_0
+
+        n_pts = max(int(n_quad_1d), 4 * max_deg + 8)
+        nodes_std, weights_std = roots_legendre(n_pts)
+        nodes = 0.5 * (nodes_std + 1.0)
+        log_weights = np.log(0.5 * weights_std)
+
+        phi_1d = np.empty((max_deg, n_pts), dtype=float)
+        for deg in range(1, max_deg + 1):
+            val, _ = self.basis.eval_1d(nodes, deg)
+            phi_1d[deg - 1] = val
+
+        coef_mat = np.zeros((self.dimension, max_deg), dtype=float)
+        for row_idx in np.flatnonzero(~zero_mask):
+            nz_dims = np.flatnonzero(indices[row_idx] > 0)
+            if len(nz_dims) != 1:
+                raise ValueError(
+                    "Additive evidence requires each non-constant multi-index to depend on a single dimension."
+                )
+            dim_d = int(nz_dims[0])
+            deg = int(indices[row_idx, dim_d])
+            coef_mat[dim_d, deg - 1] += alpha[row_idx]
+
+        f_vals = coef_mat @ phi_1d  # (dimension, n_pts)
+        log_int_1d = logsumexp(f_vals + log_weights[np.newaxis, :], axis=1)
+        return float(alpha_0 + np.sum(log_int_1d))
+
+    def _compute_log_evidence_factored(self, n_quad_1d=32, n_mc=8192):
+        """
+        Exact Fubini connected-component factorization for sparse, hyperbolic-cross,
+        pruned, or additive orthonormal surrogates on [0, 1]^D.
+
+        Decomposes active multi-indices into independent variable components C_k:
+          - Unused coordinates contribute 0.0.
+          - Singleton components (|C_k| == 1) use batched exact 1D quadrature.
+          - Coupled components of size 2..3 use exact 2D/3D tensor quadrature.
+          - Larger coupled components (|C_k| >= 4) use Laplace-QMC / Sobol-QMC
+            strictly inside their reduced subspace C_k.
+        """
+        from collections import deque
+        from scipy.optimize import minimize
+        from scipy.stats import qmc
+        from .basis import HaarBasis, WalshBasis
+
+        indices = np.asarray(self.basis.multi_indices, dtype=int)
+        alpha = np.asarray(self.alpha, dtype=float)
+        if len(indices) == 0:
+            return 0.0
+
+        zero_mask = np.all(indices == 0, axis=1)
+        alpha_0 = float(np.sum(alpha[zero_mask]))
+
+        active_rows = np.flatnonzero((~zero_mask) & (np.abs(alpha) > 0.0))
+        if len(active_rows) == 0:
+            return alpha_0
+
+        adj = {}
+        dim_to_rows = {}
+        for r in active_rows:
+            nz = np.flatnonzero(indices[r] > 0)
+            if len(nz) == 0:
+                continue
+            d0 = int(nz[0])
+            dim_to_rows.setdefault(d0, []).append(int(r))
+            if d0 not in adj:
+                adj[d0] = set()
+            for d_other in nz[1:]:
+                d_int = int(d_other)
+                if d_int not in adj:
+                    adj[d_int] = set()
+                adj[d0].add(d_int)
+                adj[d_int].add(d0)
+
+        visited = set()
+        singleton_dims = []
+        singleton_rows = []
+        coupled_comps = []
+
+        for d_start in sorted(adj.keys()):
+            if d_start in visited:
+                continue
+            comp_dims = []
+            queue = deque([d_start])
+            visited.add(d_start)
+            while queue:
+                cur = queue.popleft()
+                comp_dims.append(cur)
+                for nbr in adj[cur]:
+                    if nbr not in visited:
+                        visited.add(nbr)
+                        queue.append(nbr)
+            comp_dims.sort()
+            comp_rows = []
+            for d_c in comp_dims:
+                comp_rows.extend(dim_to_rows.get(d_c, []))
+            if len(comp_dims) == 1:
+                singleton_dims.append(comp_dims[0])
+                singleton_rows.extend(comp_rows)
+            else:
+                coupled_comps.append((comp_dims, comp_rows))
+
+        total_log_int = 0.0
+
+        # Batched exact 1D integration for all singleton components
+        if singleton_dims:
+            if isinstance(self.basis, (HaarBasis, WalshBasis)):
+                for d_s in singleton_dims:
+                    rows_d = dim_to_rows[d_s]
+                    sub_idx = indices[rows_d][:, [d_s]]
+                    sub_b = self.basis.__class__(dimension=1, multi_indices=sub_idx)
+                    sub_s = Surrogate(sub_b)
+                    sub_s.alpha = alpha[rows_d]
+                    total_log_int += sub_s._compute_log_evidence_exact_1d()
+            else:
+                max_deg_s = int(np.max(indices[singleton_rows]))
+                n_pts = max(int(n_quad_1d), 4 * max_deg_s + 8)
+                nodes_std, weights_std = roots_legendre(n_pts)
+                nodes = 0.5 * (nodes_std + 1.0)
+                log_weights = np.log(0.5 * weights_std)
+                vals_1d, _ = self.basis.eval_1d_upto(nodes, max_deg_s)
+                phi_1d = vals_1d[1:]  # (max_deg_s, n_pts)
+
+                dim_pos = {d: i for i, d in enumerate(singleton_dims)}
+                coef_mat = np.zeros((len(singleton_dims), max_deg_s), dtype=float)
+                for r in singleton_rows:
+                    nz = np.flatnonzero(indices[r] > 0)
+                    d_s = int(nz[0])
+                    deg = int(indices[r, d_s])
+                    coef_mat[dim_pos[d_s], deg - 1] += alpha[r]
+
+                f_vals = coef_mat @ phi_1d
+                log_int_1d = logsumexp(f_vals + log_weights[np.newaxis, :], axis=1)
+                total_log_int += float(np.sum(log_int_1d))
+
+        # Restricted sub-surrogate integration for coupled components
+        for comp_dims, comp_rows in coupled_comps:
+            d_k = len(comp_dims)
+            comp_rows_arr = np.asarray(sorted(set(comp_rows)), dtype=int)
+            sub_idx = indices[comp_rows_arr][:, comp_dims]
+            sub_b = self.basis.__class__(dimension=d_k, multi_indices=sub_idx)
+            sub_s = Surrogate(sub_b)
+            coef_map = {
+                tuple(int(v) for v in sub_idx[i]): float(alpha[comp_rows_arr[i]])
+                for i in range(len(comp_rows_arr))
+            }
+            sub_s.alpha = np.array(
+                [coef_map[tuple(int(v) for v in row)] for row in sub_b.multi_indices],
+                dtype=float,
+            )
+
+            if d_k <= 3:
+                total_log_int += sub_s._compute_log_evidence_quadrature()
+            else:
+                if not isinstance(self.basis, (HaarBasis, WalshBasis)):
+                    from scipy.stats import qmc
+
+                    pts_probe = qmc.Sobol(d=d_k, scramble=False).random_base2(m=8)
+                    y_probe = sub_s.evaluate(pts_probe)
+                    if float(np.max(y_probe) - np.percentile(y_probe, 10)) > 6.0:
+                        total_log_int += sub_s._compute_log_evidence_laplace_mc(
+                            n_mc=min(n_mc, 8192)
+                        )
+                        continue
+                total_log_int += sub_s._compute_log_evidence_mc(n_mc=n_mc)
+
+        return float(alpha_0 + total_log_int)
+
+    def _compute_log_evidence_active_subspace(
+        self, n_mc=8192, n_quad_1d=32, defensive_weight=0.15
+    ):
+        """
+        High-dimensional log-evidence integration for ActiveSubspaceBasis on [0, 1]^D.
+
+        Uses exact tensor Gauss-Legendre when <= 3 input coordinates are active, and
+        exact 1D-tilted + additive-canceling Sobol QMC importance sampling in >= 4D,
+        keeping 100% of quadrature samples strictly inside [0, 1]^D.
+        """
+        W1 = self.basis.W1
+        J_sub = self.basis.J_sub
+        J_res = self.basis.J_res
+        alpha_sub = np.asarray(self.alpha[:J_sub], dtype=float)
+        alpha_res = np.asarray(self.alpha[J_sub:], dtype=float)
+
+        active_w = np.max(np.abs(W1), axis=1) > 1e-12
+        if J_res > 0:
+            p_res = self.basis.residual_degree
+            # Additive layout: outer deg 1..p_res, inner dim D-1..0
+            coef_res = np.zeros((self.dimension, p_res), dtype=float)
+            row_cursor = 0
+            for deg in range(1, p_res + 1):
+                for d in range(self.dimension - 1, -1, -1):
+                    coef_res[d, deg - 1] = alpha_res[row_cursor]
+                    row_cursor += 1
+            active_res = np.any(np.abs(coef_res) > 1e-12, axis=1)
+        else:
+            p_res = 0
+            coef_res = np.zeros((self.dimension, 0), dtype=float)
+            active_res = np.zeros(self.dimension, dtype=bool)
+
+        active_dims = np.flatnonzero(active_w | active_res)
+        d_act = len(active_dims)
+        if d_act == 0:
+            return float(alpha_sub[0]) if J_sub > 0 else 0.0
+
+        # Exact low-D quadrature when active input coordinates <= 3
+        if d_act <= 3:
+            n_q = 32 if d_act <= 2 else 14
+            gl_n, gl_w = roots_legendre(n_q)
+            n_1d = 0.5 * (gl_n + 1.0)
+            w_1d = 0.5 * gl_w
+            grids = np.meshgrid(*([n_1d] * d_act), indexing="ij")
+            pts_act = np.column_stack([g.ravel() for g in grids])
+            w_grids = np.meshgrid(*([w_1d] * d_act), indexing="ij")
+            wts = np.ones(pts_act.shape[0], dtype=float)
+            for wg in w_grids:
+                wts *= wg.ravel()
+            pts_full = np.full((len(pts_act), self.dimension), 0.5, dtype=float)
+            pts_full[:, active_dims] = pts_act
+            y = self.evaluate(pts_full)
+            return float(logsumexp(y + np.log(wts)))
+
+        # Locate mode of low-dimensional active-subspace component
+        sub_surr = Surrogate(self.basis.sub_basis)
+        sub_surr.alpha = alpha_sub
+        r = self.basis.rank
+        eta_full = np.zeros(self.dimension, dtype=float)
+
+        if J_sub > 1 and float(np.linalg.norm(alpha_sub[1:])) > 1e-6:
+            from scipy.optimize import minimize
+            from scipy.stats import norm
+
+            z_starts = [np.full(r, 0.5, dtype=float)]
+            rng_probe = np.random.default_rng(0)
+            for _ in range(3):
+                z_starts.append(rng_probe.uniform(0.1, 0.9, size=r))
+            best_z = z_starts[0]
+            best_f = float(sub_surr.evaluate(best_z))
+            bounds_r = [(1e-4, 1.0 - 1e-4)] * r
+            for z0 in z_starts:
+                try:
+                    res_opt = minimize(
+                        lambda z: -float(sub_surr.evaluate(z)),
+                        z0,
+                        jac=lambda z: -np.asarray(sub_surr.gradient(z), dtype=float),
+                        method="L-BFGS-B",
+                        bounds=bounds_r,
+                        options={"maxiter": 35, "gtol": 1e-5},
+                    )
+                    z_cand = np.clip(res_opt.x, 1e-4, 1.0 - 1e-4)
+                    f_cand = float(sub_surr.evaluate(z_cand))
+                    if f_cand > best_f:
+                        best_f = f_cand
+                        best_z = z_cand
+                except Exception:
+                    pass
+
+            if self.basis.coord_map == "probit":
+                s_star = norm.ppf(best_z) * self.basis.scale
+                z_raw_target = s_star
+            else:
+                z_raw_star = self.basis._z_min + best_z * self.basis._z_span
+                z_raw_target = z_raw_star - (W1.T @ self.basis.center)
+
+            # First-order exponential tilt matching E[W1^T (u - center)] ~ z_raw_target
+            eta_full = np.clip(W1 @ (12.0 * z_raw_target), -6.0, 6.0)
+
+        # Build exact 1D additive + tilted importance samplers on [0, 1] for each d in active_dims
+        n_gl = max(int(n_quad_1d), 4 * p_res + 16)
+        gl_n, gl_w = roots_legendre(n_gl)
+        nodes_gl = 0.5 * (gl_n + 1.0)
+        log_w_gl = np.log(0.5 * gl_w)
+
+        n_cdf = 65
+        cdf_x = np.linspace(0.0, 1.0, n_cdf)
+
+        if p_res > 0:
+            vals_gl, _ = self.basis.residual_basis.eval_1d_upto(nodes_gl, p_res)
+            phi_gl = vals_gl[1:]  # (p_res, n_gl)
+            vals_cdf, _ = self.basis.residual_basis.eval_1d_upto(cdf_x, p_res)
+            phi_cdf = vals_cdf[1:]  # (p_res, n_cdf)
+            g_gl = coef_res[active_dims] @ phi_gl  # (d_act, n_gl)
+            g_cdf = coef_res[active_dims] @ phi_cdf  # (d_act, n_cdf)
+        else:
+            g_gl = np.zeros((d_act, n_gl), dtype=float)
+            g_cdf = np.zeros((d_act, n_cdf), dtype=float)
+
+        eta_act = eta_full[active_dims]  # (d_act,)
+
+        # Normalizing constants log Z_d for untitled (defensive) and tilted 1D factors
+        logZ_0 = logsumexp(g_gl + log_w_gl[np.newaxis, :], axis=1)
+        log_f_eta_gl = g_gl + eta_act[:, np.newaxis] * nodes_gl[np.newaxis, :]
+        logZ_eta = logsumexp(log_f_eta_gl + log_w_gl[np.newaxis, :], axis=1)
+
+        def _build_cdfs(log_dens_grid, log_norm_const):
+            dens = np.exp(log_dens_grid - log_norm_const[:, np.newaxis])
+            # Trapezoidal cumulative integral normalized to [0, 1]
+            trap = 0.5 * (dens[:, :-1] + dens[:, 1:]) * (1.0 / (n_cdf - 1))
+            cdfs = np.zeros((d_act, n_cdf), dtype=float)
+            cdfs[:, 1:] = np.cumsum(trap, axis=1)
+            cdfs[:, -1] = np.maximum(cdfs[:, -1], 1e-15)
+            cdfs /= cdfs[:, -1:]
+            return cdfs
+
+        cdfs_0 = _build_cdfs(g_cdf, logZ_0)
+        cdfs_eta = _build_cdfs(
+            g_cdf + eta_act[:, np.newaxis] * cdf_x[np.newaxis, :], logZ_eta
+        )
+
+        from scipy.stats import qmc
+
+        m_qmc = max(8, int(np.ceil(np.log2(max(256, n_mc)))))
+        u_sobol = qmc.Sobol(d=d_act, scramble=False).random_base2(m=m_qmc)
+        n_tot = len(u_sobol)
+
+        beta_def = float(np.clip(defensive_weight, 0.02, 0.95))
+        n_def = max(16, int(round(beta_def * n_tot)))
+        n_tilt = n_tot - n_def
+
+        pts_act = np.empty((n_tot, d_act), dtype=float)
+        for idx_a in range(d_act):
+            if n_def > 0:
+                pts_act[:n_def, idx_a] = np.interp(
+                    u_sobol[:n_def, idx_a], cdfs_0[idx_a], cdf_x
+                )
+            if n_tilt > 0:
+                pts_act[n_def:, idx_a] = np.interp(
+                    u_sobol[n_def:, idx_a], cdfs_eta[idx_a], cdf_x
+                )
+
+        pts_full = np.full((n_tot, self.dimension), 0.5, dtype=float)
+        pts_full[:, active_dims] = pts_act
+
+        # Exact log q(u) evaluates the true normalized densities 1/Z * exp(g_d(u_d) + eta_d u_d)
+        if p_res > 0:
+            # Vectorized evaluation of g_d(pts_act[:, i]) via 1D residual basis
+            vals_pts, _ = self.basis.residual_basis.eval_1d_upto(pts_act, p_res)
+            # vals_pts[1:] has shape (p_res, n_tot, d_act)
+            g_pts = np.einsum("dk,kmd->md", coef_res[active_dims], vals_pts[1:])
+        else:
+            g_pts = np.zeros((n_tot, d_act), dtype=float)
+
+        log_q0 = np.sum(g_pts - logZ_0[np.newaxis, :], axis=1)
+        log_q_eta = np.sum(
+            g_pts + pts_act * eta_act[np.newaxis, :] - logZ_eta[np.newaxis, :],
+            axis=1,
+        )
+
+        if n_tilt == 0:
+            log_q = log_q0
+        elif n_def == 0:
+            log_q = log_q_eta
+        else:
+            w_def = n_def / float(n_tot)
+            w_tilt = n_tilt / float(n_tot)
+            log_q = np.logaddexp(math.log(w_def) + log_q0, math.log(w_tilt) + log_q_eta)
+
+        y_vals = self.evaluate(pts_full)
+        return float(logsumexp(y_vals - log_q) - math.log(n_tot))
+
+    def _compute_log_evidence_mc(self, n_mc=16384):
+        """
+        Compute log-evidence on [0, 1]^d using deterministic Sobol QMC integration
+        in log-space. Deterministic sampling ensures stable convergence checks.
+        """
+        m = max(1, int(np.ceil(np.log2(max(2, n_mc)))))
+        sampler = qmc.Sobol(d=self.dimension, scramble=False)
+        pts = sampler.random_base2(m=m)
+        y = self.evaluate(pts)
+        return float(logsumexp(y) - np.log(len(y)))
+
+    def _compute_log_evidence_geometric(self):
+        """
+        Compute log-evidence geometrically using the Aitchison cosh(r) + 3rd-order
+        interaction tensor expansion (valid for orthonormal bases with small r).
+        """
+        from .basis import BSplineLinearBasis, OrthonormalBasis, SimplexLinearBasis
+
+        if isinstance(self.basis, (BSplineLinearBasis, SimplexLinearBasis)):
+            warnings.warn(
+                f"Geometric Aitchison evidence assumes an orthonormal basis with Phi_0 = 1; "
+                f"results for {self.basis.__class__.__name__} are not valid. "
+                f"Use method='auto' or 'quadrature' instead.",
+                UserWarning,
+                stacklevel=3,
+            )
+
+        alpha_0 = float(self.alpha[0])
+        if len(self.alpha) <= 1:
+            return alpha_0
+
+        r_vec = self.alpha[1:]
+        r = float(np.linalg.norm(r_vec))
+        log_cosh_r = _log_cosh(r)
+
+        try:
+            J = len(self.basis.multi_indices)
+            if J > 250:
+                return float(alpha_0 + log_cosh_r)
+
+            if (
+                type(self.basis).compute_interaction_tensor
+                is not OrthonormalBasis.compute_interaction_tensor
+            ):
+                T = self.basis.compute_interaction_tensor()
+            else:
+                T = self.compute_interaction_tensor()
+
+            T_sub = T[1:, 1:, 1:]
+            third_order_term = (
+                float(np.einsum("ijk,i,j,k->", T_sub, r_vec, r_vec, r_vec)) / 6.0
+            )
+
+            # Combine cosh(r) + third_order_term safely in log-space
+            if log_cosh_r > 500.0:
+                return float(alpha_0 + log_cosh_r)
+
+            ratio = third_order_term * np.exp(-log_cosh_r)
+            if 1.0 + ratio <= 0.0:
+                return float(alpha_0 + log_cosh_r)
+
+            return float(alpha_0 + log_cosh_r + np.log1p(ratio))
+
+        except NotImplementedError:
+            return float(alpha_0 + log_cosh_r)
+
+    def compute_log_evidence(
+        self, method="auto", n_quad=None, n_mc=16384, sparse_level=None
+    ):
+        """
+        Compute log-evidence log(Z) = log(int_{[0, 1]^N} exp(L_tilde(u)) du)
+        for the current surrogate on the unit hypercube [0, 1]^N.
+
+        Parameters:
+            method (str): Integration method:
+                - 'auto' (default): Exact closed-form for SimplexLinearBasis (any d)
+                  and 1D B-spline/Haar/Walsh; log-space tensor-product quadrature
+                  for d <= 3; mode-aware Laplace-preconditioned QMC ('laplace_mc')
+                  for concentrated smooth surrogates in d >= 4 (falling back to
+                  uniform Sobol QMC for flat or piecewise-constant surrogates).
+                - 'exact': Exact closed-form (SimplexLinearBasis in any d;
+                  1D BSplineLinearBasis, HaarBasis, WalshBasis).
+                - 'quadrature': Log-space tensor-product quadrature.
+                - 'sparse_grid': Isotropic Smolyak Clenshaw-Curtis sparse grid.
+                - 'laplace_mc': Mode-aware Laplace + defensive Uniform Sobol QMC.
+                - 'mc': Deterministic uniform Sobol QMC integration in log-space.
+                - 'geometric': Original Aitchison cosh(r) + 3rd-order tensor expansion
+                  (overflow-safe; accurate only for orthonormal bases with small r).
+            n_quad (int, optional): Number of 1D quadrature points per dimension.
+            n_mc (int): Number of Sobol QMC points (rounded up to power of 2).
+            sparse_level (int, optional): Accuracy level for 'sparse_grid'.
+
+        Returns:
+            float: Estimated log-evidence log(Z).
+        """
+        from .basis import BSplineLinearBasis, HaarBasis, SimplexLinearBasis, WalshBasis
+        from .subspace import ActiveSubspaceBasis
+
+        if self.alpha is None or len(self.alpha) == 0:
+            return 0.0
+
+        method_lower = method.lower()
+        if method_lower == "geometric":
+            return self._compute_log_evidence_geometric()
+        if method_lower == "exact":
+            return self._compute_log_evidence_exact()
+        if method_lower == "quadrature":
+            return self._compute_log_evidence_quadrature(n_quad=n_quad)
+        if method_lower == "sparse_grid":
+            return self._compute_log_evidence_sparse_grid(level=sparse_level)
+        if method_lower == "laplace_mc":
+            return self._compute_log_evidence_laplace_mc(n_mc=n_mc)
+        if method_lower == "mc":
+            return self._compute_log_evidence_mc(n_mc=n_mc)
+        if method_lower != "auto":
+            raise ValueError(
+                f"Unknown evidence method '{method}'. Choose from 'auto', 'exact', "
+                "'quadrature', 'sparse_grid', 'laplace_mc', 'mc', or 'geometric'."
+            )
+
+        # Auto dispatch
+        if isinstance(self.basis, SimplexLinearBasis):
+            return self._compute_log_evidence_exact_simplex()
+        if isinstance(self.basis, ActiveSubspaceBasis):
+            return self._compute_log_evidence_active_subspace(
+                n_mc=n_mc, n_quad_1d=n_quad if n_quad is not None else 32
+            )
+        if self.dimension == 1 and isinstance(
+            self.basis, (BSplineLinearBasis, HaarBasis, WalshBasis)
+        ):
+            return self._compute_log_evidence_exact_1d()
+        if self.dimension <= 3:
+            return self._compute_log_evidence_quadrature(n_quad=n_quad)
+        if getattr(self.basis, "_is_unit_constant_zero", False):
+            return self._compute_log_evidence_factored(
+                n_quad_1d=n_quad if n_quad is not None else 32,
+                n_mc=n_mc,
+            )
+
+        # High-dimensional auto dispatch (d >= 4):
+        # Use mode-aware Laplace-preconditioned QMC when smooth gradients exist
+        # and the surrogate is concentrated; otherwise uniform Sobol QMC.
+        if not isinstance(self.basis, (HaarBasis, WalshBasis)):
+            pts_probe = qmc.Sobol(d=self.dimension, scramble=False).random_base2(m=8)
+            y_probe = self.evaluate(pts_probe)
+            if float(np.max(y_probe) - np.percentile(y_probe, 10)) > 6.0:
+                return self._compute_log_evidence_laplace_mc(n_mc=min(n_mc, 8192))
+        return self._compute_log_evidence_mc(n_mc=n_mc)
+
+    def compute_evidence(
+        self, method="auto", n_quad=None, n_mc=16384, sparse_level=None
+    ):
+        """
+        Compute the evidence Z = exp(compute_log_evidence(...)).
+
+        Parameters:
+            method (str): Integration method ('auto', 'exact', 'quadrature',
+                'sparse_grid', 'laplace_mc', 'mc', 'geometric').
+            n_quad (int, optional): Number of 1D quadrature points per dimension.
+            n_mc (int): Number of Sobol QMC points.
+            sparse_level (int, optional): Accuracy level for 'sparse_grid'.
+
+        Returns:
+            float: Evidence Z.
+        """
+        return float(
+            np.exp(
+                self.compute_log_evidence(
+                    method=method,
+                    n_quad=n_quad,
+                    n_mc=n_mc,
+                    sparse_level=sparse_level,
+                )
+            )
+        )
+
+
+BasisSurrogate = Surrogate
