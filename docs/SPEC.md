@@ -312,7 +312,8 @@ The source package resides in `basilar/` and is organized into twelve modules:
   - `boundaries`: accepts `"reflective"` (default), `"periodic"`, booleans, or per-dimension lists; normalizes aliases (`"reflect"`, `"wrap"`, `"wrapped"`) and sets `self.is_periodic`.
   - `map_u_to_theta(u)` / `map_theta_to_u(theta)`: Accepts `(N,)` or `(M, N)` arrays; defaults to identity if transforms are `None`.
   - `sample(num_samples=1, seed=None)`: Draws uniform points in $[0, 1]^{\text{dim}}$ (using an isolated `default_rng(seed)` when provided) and maps to $\Theta$.
-  - `Prior.from_distributions(dist_configs, names=None, boundaries=None)`: Factory accepting dicts (e.g., `{"type": "normal", "mu": 10.0, "sigma": 2.0, "boundary": "reflective"}` or `"periodic": True`) or tuples/lists (e.g., `("uniform", 0.0, 12.0)`). Supports aliases `unif`, `norm`, `lognorm`, `expon`, `exp`.
+  - `Prior.from_distributions(dist_configs, names=None, boundaries=None)`: Factory accepting dicts (e.g., `{"type": "normal", "mu": 10.0, "sigma": 2.0, "boundary": "reflective"}` or `"periodic": True`, or `{"type": "custom", "log_prior": fn, "a": -5.0, "b": 5.0, "n_grid": 2048, "interp": "linear"}`) or tuples/lists (e.g., `("uniform", 0.0, 12.0)`). Supports aliases `unif`, `norm`, `lognorm`, `expon`, `exp`, `log_prior`, `tabulated`.
+  - `Prior.from_log_prior(log_prior, bounds, n_grid=None, interp="linear", names=None, boundaries=None, joint=False, max_grid_points=2_000_000)`: Evaluates arbitrary user-defined `log_prior` callable(s) on a uniform grid, integrates the normalized CDF via trapezoidal quadrature, and constructs picklable forward and inverse transforms (`"linear"` via `np.interp` by default, or `"pchip"`). Accepts a list of $N$ 1D callables (separable $\mathcal{O}(N \cdot n_{\text{grid}})$ scaling) or a single coupled $N$-D callable with `joint=True` (vectorized Rosenblatt conditional grid inversion, guarded by `max_grid_points`).
 
 ### 3.2 `basis.py` — Basis Function Spaces on $[0, 1]^N$
 
@@ -430,7 +431,8 @@ The source package resides in `basilar/` and is organized into twelve modules:
 | `names` | `None` | Parameter names (defaults to `["theta_0", ..., "theta_{N-1}"]`). |
 | `prior_transforms` / `cdf_transforms` | `None` | Lists of 1D inverse-CDF / CDF callables (identity if `None`). |
 | `boundaries` | `None` | `"reflective"` (default), `"periodic"`, bool, or per-dimension sequence (also settable via `"boundary"` / `"periodic"` keys in `from_distributions` dicts). |
-| `dist_configs` | *required* (`from_distributions`) | List of dicts or tuples (`"uniform"`/`"unif"`, `"normal"`/`"norm"`, `"beta"`, `"gamma"`, `"lognormal"`/`"lognorm"`, `"exponential"`/`"expon"`/`"exp"`). |
+| `dist_configs` | *required* (`from_distributions`) | List of dicts or tuples (`"uniform"`/`"unif"`, `"normal"`/`"norm"`, `"beta"`, `"gamma"`, `"lognormal"`/`"lognorm"`, `"exponential"`/`"expon"`/`"exp"`, `"custom"`/`"log_prior"`/`"tabulated"`). |
+| `log_prior`, `bounds`, `joint` | *required* (`from_log_prior`), `False` | Separable 1D `log_prior` callable(s) or coupled $N$-D `log_prior` (`joint=True`) tabulated on uniform grids over finite `bounds` (`n_grid` points/axis, `interp="linear"` or `"pchip"`). |
 
 ### `OrthonormalBasis`, `ActiveSubspaceBasis` & `discover_active_subspace`
 

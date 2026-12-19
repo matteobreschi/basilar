@@ -231,25 +231,9 @@ def run_config(label, initial_beta, tempering_iters, de_jump_prob, prod_de_jump_
 
 def make_figure(results, samples_map, log_z_true, true_weights, out_pdf, out_png):
     apply_paper_style()
-    fig, (ax1, ax2, ax3) = plt.subplots(1, 3, figsize=(14.4, 4.4))
+    fig, (ax2, ax3) = plt.subplots(1, 2, figsize=(10.2, 4.3))
 
-    # Panel 1: 2D marginal projection (u_0, u_1) comparing Baseline vs Tempering+DE-MC
-    base_s = samples_map["Baseline"]
-    demc_s = samples_map["Tempering + DE-MC"]
-    ax1.scatter(base_s[::4, 0], base_s[::4, 1], s=7, alpha=0.22, color="#D55E00", label="Baseline")
-    ax1.scatter(demc_s[::4, 0], demc_s[::4, 1], s=7, alpha=0.22, color="#0072B2", label="Tempering + DE-MC")
-    theta_c = np.linspace(0.0, 2.0 * np.pi, 100)
-    for k, c in enumerate(CENTERS):
-        ax1.plot(c[0] + 2.5 * SIGMA * np.cos(theta_c), c[1] + 2.5 * SIGMA * np.sin(theta_c), "k--", lw=1.1)
-        ax1.text(c[0], c[1] + 3.2 * SIGMA, f"M{k+1} ({true_weights[k]:.2f})", ha="center", va="bottom", fontsize=7.8, color="#111827")
-    ax1.set_xlim(0.0, 1.0)
-    ax1.set_ylim(0.0, 1.0)
-    ax1.set_xlabel(r"$u_1$")
-    ax1.set_ylabel(r"$u_2$")
-    ax1.legend(loc="lower right", fontsize=8.0, frameon=True, framealpha=0.92, markerscale=2.0)
-    ax1.grid(True, alpha=0.22)
-
-    # Panel 2: Mode-weight recovery bar chart
+    # Panel 1: Mode-weight recovery bar chart
     x = np.arange(len(CENTERS))
     w = 0.20
     ax2.bar(x - 1.5 * w, true_weights, width=w, color="#111827", alpha=0.85, label="Exact")
@@ -264,10 +248,10 @@ def make_figure(results, samples_map, log_z_true, true_weights, out_pdf, out_png
     ax2.set_xticklabels([f"Mode {k+1}" for k in range(len(CENTERS))])
     ax2.set_ylabel("Mode Probability Mass")
     ax2.set_ylim(0.0, max(true_weights) * 1.32)
-    ax2.legend(loc="upper right", fontsize=7.6, frameon=True, framealpha=0.92)
+    ax2.legend(loc="upper right", fontsize=8.0, frameon=True, framealpha=0.92)
     ax2.grid(True, axis="y", alpha=0.22)
 
-    # Panel 3: Log-evidence accuracy vs exact log Z_true (PSIS-RIS)
+    # Panel 2: Log-evidence accuracy vs exact log Z_true (PSIS-RIS)
     order = ["Baseline", "Tempering", "Tempering + DE-MC"]
     cols = ["#D55E00", "#E69F00", "#0072B2"]
     xc = np.arange(len(order))

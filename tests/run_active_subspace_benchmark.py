@@ -20,6 +20,7 @@ import time
 from pathlib import Path
 
 import matplotlib
+
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
@@ -73,7 +74,7 @@ def make_target(dim, W_star, s1=0.20, s2=0.16, bend=1.0, sigma_bg=0.60):
                - 0.5 / (dim * sigma_bg^2) * sum_d (u_d - 0.5)^2
     where z = W*^T (u - 0.5).
     """
-    var_bg = dim * (sigma_bg ** 2)
+    var_bg = dim * (sigma_bg**2)
 
     def log_like(u):
         d = np.asarray(u, dtype=float) - 0.5
@@ -87,11 +88,20 @@ def make_target(dim, W_star, s1=0.20, s2=0.16, bend=1.0, sigma_bg=0.60):
     return log_like
 
 
-def estimate_log_z_mc(dim, W_star, n_mc=400_000, batch_size=50_000, seed=99999,
-                      s1=0.20, s2=0.16, bend=1.0, sigma_bg=0.60):
+def estimate_log_z_mc(
+    dim,
+    W_star,
+    n_mc=400_000,
+    batch_size=50_000,
+    seed=99999,
+    s1=0.20,
+    s2=0.16,
+    bend=1.0,
+    sigma_bg=0.60,
+):
     """High-precision vectorized Monte Carlo reference for log Z_true and its SE."""
     rng = np.random.default_rng(seed)
-    var_bg = dim * (sigma_bg ** 2)
+    var_bg = dim * (sigma_bg**2)
     vals = np.empty(n_mc, dtype=float)
     pos = 0
     while pos < n_mc:
@@ -103,7 +113,7 @@ def estimate_log_z_mc(dim, W_star, n_mc=400_000, batch_size=50_000, seed=99999,
         r2 = (Z[:, 1] - bend * (Z[:, 0] ** 2 - 1.0 / 12.0)) / s2
         l_sub = -0.5 * (r1 * r1 + r2 * r2)
         l_bg = -0.5 * np.einsum("ij,ij->i", D, D) / var_bg
-        vals[pos:pos + m] = l_sub + l_bg
+        vals[pos : pos + m] = l_sub + l_bg
         pos += m
 
     log_z = float(logsumexp(vals) - np.log(n_mc))
@@ -157,7 +167,7 @@ def run_config(dim, W_star, log_like, log_z_true, method_key, seed):
         num_samples = 320
         max_iters = 10
         hmc_steps_fit = 5
-        step_size_init = 0.06 / (dim ** 0.25)
+        step_size_init = 0.06 / (dim**0.25)
         expansion_strategy = "degree"
         expansion_patience = 25
     elif method_key == "additive":
@@ -166,7 +176,7 @@ def run_config(dim, W_star, log_like, log_z_true, method_key, seed):
         num_samples = 320
         max_iters = 8
         hmc_steps_fit = 5
-        step_size_init = 0.06 / (dim ** 0.25)
+        step_size_init = 0.06 / (dim**0.25)
         expansion_strategy = "degree"
         expansion_patience = 99
     else:
@@ -215,7 +225,11 @@ def run_config(dim, W_star, log_like, log_z_true, method_key, seed):
         diffs = np.linalg.norm(np.diff(chains, axis=1), axis=-1)
         acc_rate = float(np.mean(diffs > 0.0))
 
-    pareto_k = float(diag_psis.get("pareto_k", np.nan)) if isinstance(diag_psis, dict) else float("nan")
+    pareto_k = (
+        float(diag_psis.get("pareto_k", np.nan))
+        if isinstance(diag_psis, dict)
+        else float("nan")
+    )
     final_r2 = float(hist[-1]["r2"]) if hist else float("nan")
 
     return {
@@ -228,8 +242,16 @@ def run_config(dim, W_star, log_like, log_z_true, method_key, seed):
         "abs_err_surrogate": float(abs(log_z_surr - log_z_true)),
         "log_z_psis_ris": float(log_z_psis),
         "log_z_psis_err": float(err_psis),
-        "log_z_mc_err": float(diag_psis.get("log_z_mc_err", err_psis)) if isinstance(diag_psis, dict) else float("nan"),
-        "log_z_surrogate_err": float(diag_psis.get("log_z_surrogate_err", 0.0)) if isinstance(diag_psis, dict) else float("nan"),
+        "log_z_mc_err": (
+            float(diag_psis.get("log_z_mc_err", err_psis))
+            if isinstance(diag_psis, dict)
+            else float("nan")
+        ),
+        "log_z_surrogate_err": (
+            float(diag_psis.get("log_z_surrogate_err", 0.0))
+            if isinstance(diag_psis, dict)
+            else float("nan")
+        ),
         "abs_err_psis_ris": float(abs(log_z_psis - log_z_true)),
         "pareto_k": pareto_k,
         "hmc_acceptance_rate": acc_rate,
@@ -242,7 +264,7 @@ def run_config(dim, W_star, log_like, log_z_true, method_key, seed):
 
 def make_figure(records, out_pdf, out_png):
     apply_paper_style()
-    fig, axes = plt.subplots(1, 3, figsize=(14.4, 4.4))
+    fig, axes = plt.subplots(1, 2, figsize=(10.2, 4.3))
 
     styles = {
         "probit": ("#0072B2", "o-", "Active Subspace (Probit)"),
@@ -250,39 +272,29 @@ def make_figure(records, out_pdf, out_png):
         "additive": ("#009E73", "^-.", "Additive Legendre (No AS)"),
     }
 
-    # Panel 1: Subspace recovery error vs N
+    # Panel 1: Absolute log-evidence error (PSIS-RIS) vs N
     ax = axes[0]
-    for mkey in ("probit", "affine"):
-        sub = [r for r in records if r["method"] == mkey]
-        ds = [r["dimension"] for r in sub]
-        es = [r["subspace_error"] for r in sub]
-        col, fmt, lbl = styles[mkey]
-        ax.plot(ds, es, fmt, color=col, lw=2.0, ms=6.0, label=lbl)
-    ax.set_xscale("log", base=2)
-    ax.set_yscale("log")
-    ax.set_ylim(7e-4, 4e-3)
-    ax.set_yticks([1e-3, 2e-3, 3e-3])
-    ax.set_yticklabels([r"$10^{-3}$", r"$2\times10^{-3}$", r"$3\times10^{-3}$"])
-    ax.set_xticks(DIMS)
-    ax.get_xaxis().set_major_formatter(plt.ScalarFormatter())
-    ax.set_xlabel(r"Dimension $N$")
-    ax.set_ylabel(r"$\|\mathbf{W}\mathbf{W}^\top - \mathbf{W}^*(\mathbf{W}^*)^\top\|_F / \sqrt{2r}$")
-    ax.legend(loc="best", fontsize=8.0, frameon=True, framealpha=0.9)
-    ax.grid(True, which="both", alpha=0.25)
-
-    # Panel 2: Absolute log-evidence error (PSIS-RIS) vs N
-    ax = axes[1]
     jitter = {"probit": 0.94, "affine": 1.00, "additive": 1.06}
     for mkey in ("probit", "affine", "additive"):
         sub = [r for r in records if r["method"] == mkey]
         ds = np.array([r["dimension"] for r in sub], dtype=float) * jitter[mkey]
-        errs_abs = np.maximum(np.array([r["abs_err_psis_ris"] for r in sub], dtype=float), 1e-4)
+        errs_abs = np.maximum(
+            np.array([r["abs_err_psis_ris"] for r in sub], dtype=float), 1e-4
+        )
         ses = np.array([r["log_z_psis_err"] for r in sub], dtype=float)
         yerr_lo = np.minimum(ses, 0.85 * errs_abs)
         col, fmt, lbl = styles[mkey]
         ax.errorbar(
-            ds, errs_abs, yerr=[yerr_lo, ses], fmt=fmt, color=col,
-            lw=2.0, ms=6.0, capsize=3.5, elinewidth=1.3, label=lbl,
+            ds,
+            errs_abs,
+            yerr=[yerr_lo, ses],
+            fmt=fmt,
+            color=col,
+            lw=2.0,
+            ms=6.0,
+            capsize=3.5,
+            elinewidth=1.3,
+            label=lbl,
         )
     ax.set_xscale("log", base=2)
     ax.set_yscale("log")
@@ -293,8 +305,8 @@ def make_figure(records, out_pdf, out_png):
     ax.legend(loc="best", fontsize=8.0, frameon=True, framealpha=0.9)
     ax.grid(True, which="both", alpha=0.25)
 
-    # Panel 3: Minimum ESS vs N
-    ax = axes[2]
+    # Panel 2: Minimum ESS vs N
+    ax = axes[1]
     for mkey in ("probit", "affine", "additive"):
         sub = [r for r in records if r["method"] == mkey]
         ds = [r["dimension"] for r in sub]
@@ -334,9 +346,15 @@ def main():
         print(f"\n[N={dim}] Reference log Z_true = {log_z_true:.5f} +/- {log_z_se:.5f}")
 
         for mkey in ("probit", "affine", "additive"):
-            rec = run_config(dim, W_star, log_like, log_z_true, mkey, seed=BASE_SEED + 10 * dim)
+            rec = run_config(
+                dim, W_star, log_like, log_z_true, mkey, seed=BASE_SEED + 10 * dim
+            )
             records.append(rec)
-            se_str = f"{rec['subspace_error']:.4f}" if rec["subspace_error"] is not None else "N/A"
+            se_str = (
+                f"{rec['subspace_error']:.4f}"
+                if rec["subspace_error"] is not None
+                else "N/A"
+            )
             print(
                 f"  {mkey:8s} | sub_err={se_str:>7s} | R2={rec['final_r2']:.3f} | "
                 f"|err_PSIS|={rec['abs_err_psis_ris']:.4f} +/- {rec['log_z_psis_err']:.4f} "
