@@ -17,7 +17,12 @@ from scipy.stats import wasserstein_distance
 from basilar.basis import LegendreBasis
 from basilar.sampler import Sampler
 from basilar.utils import mcmc_diagnostics
-from tests.plot_utils import get_plot_path, save_fig, save_json_summary
+from tests.plot_utils import (
+    apply_paper_style,
+    get_plot_path,
+    save_fig,
+    save_json_summary,
+)
 
 
 OUTPUT_CATEGORY = "nested_sampling_comparison"
@@ -122,14 +127,14 @@ class Composite8DTarget:
         self.dim = 8
         # Block 1 (u0, u1): Cubic-skewed curved banana
         self.sx, self.sy = 0.14, 0.08
-        self.inv_2sx2 = 0.5 / (self.sx ** 2)
-        self.inv_2sy2 = 0.5 / (self.sy ** 2)
+        self.inv_2sx2 = 0.5 / (self.sx**2)
+        self.inv_2sy2 = 0.5 / (self.sy**2)
         norm_y = np.sqrt(2.0 * np.pi) * self.sy
 
         def _pair_integrand(x):
             dx = x - 0.35
-            lx = -self.inv_2sx2 * (dx ** 2) - 1.5 * (dx ** 3)
-            mu_x = 0.28 + 0.50 * (x ** 2)
+            lx = -self.inv_2sx2 * (dx**2) - 1.5 * (dx**3)
+            mu_x = 0.28 + 0.50 * (x**2)
             ym = 0.5 * (
                 erf((1.0 - mu_x) / (np.sqrt(2.0) * self.sy))
                 - erf((0.0 - mu_x) / (np.sqrt(2.0) * self.sy))
@@ -144,8 +149,8 @@ class Composite8DTarget:
         self.m1 = np.array([0.28, 0.32])
         self.m2 = np.array([0.72, 0.68])
         s_bm = 0.085
-        self.c1 = (s_bm ** 2) * np.array([[1.0, 0.6], [0.6, 1.0]])
-        self.c2 = (s_bm ** 2) * np.array([[1.0, -0.5], [-0.5, 1.0]])
+        self.c1 = (s_bm**2) * np.array([[1.0, 0.6], [0.6, 1.0]])
+        self.c2 = (s_bm**2) * np.array([[1.0, -0.5], [-0.5, 1.0]])
         self.inv_c1 = np.linalg.inv(self.c1)
         self.inv_c2 = np.linalg.inv(self.c2)
         self.norm1 = -0.5 * (2.0 * np.log(2.0 * np.pi) + np.linalg.slogdet(self.c1)[1])
@@ -160,15 +165,25 @@ class Composite8DTarget:
         wts = (wx * wy).ravel()
         d1 = pts - self.m1
         d2 = pts - self.m2
-        lp1 = np.log(self.w1) + self.norm1 - 0.5 * np.einsum("ni,ij,nj->n", d1, self.inv_c1, d1)
-        lp2 = np.log(self.w2) + self.norm2 - 0.5 * np.einsum("ni,ij,nj->n", d2, self.inv_c2, d2)
+        lp1 = (
+            np.log(self.w1)
+            + self.norm1
+            - 0.5 * np.einsum("ni,ij,nj->n", d1, self.inv_c1, d1)
+        )
+        lp2 = (
+            np.log(self.w2)
+            + self.norm2
+            - 0.5 * np.einsum("ni,ij,nj->n", d2, self.inv_c2, d2)
+        )
         self.log_z2 = float(logsumexp(np.logaddexp(lp1, lp2) + np.log(wts)))
 
         # Block 3 (u4..u7): 4D strongly correlated Toeplitz Gaussian
         idx = np.arange(4)
-        self.cov3 = (0.09 ** 2) * (0.65 ** np.abs(idx[:, None] - idx[None, :]))
+        self.cov3 = (0.09**2) * (0.65 ** np.abs(idx[:, None] - idx[None, :]))
         self.inv_c3 = np.linalg.inv(self.cov3)
-        self.log_z3 = float(0.5 * (4.0 * np.log(2.0 * np.pi) + np.linalg.slogdet(self.cov3)[1]))
+        self.log_z3 = float(
+            0.5 * (4.0 * np.log(2.0 * np.pi) + np.linalg.slogdet(self.cov3)[1])
+        )
 
         self.log_z_true = float(self.log_z1 + self.log_z2 + self.log_z3)
 
@@ -176,8 +191,8 @@ class Composite8DTarget:
         u = np.asarray(u, dtype=float)
         dx = u[0] - 0.35
         l1 = (
-            -self.inv_2sx2 * (dx ** 2)
-            - 1.5 * (dx ** 3)
+            -self.inv_2sx2 * (dx**2)
+            - 1.5 * (dx**3)
             - self.inv_2sy2 * ((u[1] - (0.28 + 0.50 * (u[0] ** 2))) ** 2)
         )
         d1 = u[2:4] - self.m1
@@ -202,11 +217,13 @@ class Composite8DTarget:
             in_x = (x >= 0.0) & (x <= 1.0)
             x = x[in_x]
             dx = x - 0.35
-            log_p = -self.inv_2sx2 * (dx ** 2) - 1.5 * (dx ** 3)
+            log_p = -self.inv_2sx2 * (dx**2) - 1.5 * (dx**3)
             log_q = -0.5 * ((dx / 0.16) ** 2)
-            acc = np.log(rng.uniform(0.0, 1.0, size=len(x))) < (log_p - log_q - max_log_ratio)
+            acc = np.log(rng.uniform(0.0, 1.0, size=len(x))) < (
+                log_p - log_q - max_log_ratio
+            )
             x_acc = x[acc]
-            y_acc = rng.normal(0.28 + 0.50 * (x_acc ** 2), self.sy)
+            y_acc = rng.normal(0.28 + 0.50 * (x_acc**2), self.sy)
             in_y = (y_acc >= 0.0) & (y_acc <= 1.0)
             u01.extend(np.column_stack([x_acc[in_y], y_acc[in_y]]))
         blk1 = np.asarray(u01[:n_samples], dtype=float)
@@ -335,8 +352,16 @@ def _run_basis_benchmark(target_obj: Composite8DTarget, ref_samples: np.ndarray)
     ev_results = {}
     for ev_key, ev_label, kw in [
         ("basis_psis_ris", "BASILAR (PSIS-RIS)", dict(method="psis_ris")),
-        ("basis_truncated_ris", "BASILAR (Truncated RIS)", dict(method="truncated_ris", hpd_fraction=0.80)),
-        ("basis_bridge", "BASILAR (Bridge)", dict(method="bridge", n_bridge_samples=300)),
+        (
+            "basis_truncated_ris",
+            "BASILAR (Truncated RIS)",
+            dict(method="truncated_ris", hpd_fraction=0.80),
+        ),
+        (
+            "basis_bridge",
+            "BASILAR (Bridge)",
+            dict(method="bridge", n_bridge_samples=300),
+        ),
         ("basis_surrogate", "BASILAR (Surrogate)", dict(method="surrogate")),
     ]:
         evals_before_ev = counter.n_evals
@@ -377,7 +402,13 @@ def _run_basis_benchmark(target_obj: Composite8DTarget, ref_samples: np.ndarray)
     return ev_results, flat_u
 
 
-def _run_dynesty_benchmark(target_obj: Composite8DTarget, ref_samples: np.ndarray, sample_method: str, key: str, label: str):
+def _run_dynesty_benchmark(
+    target_obj: Composite8DTarget,
+    ref_samples: np.ndarray,
+    sample_method: str,
+    key: str,
+    label: str,
+):
     cfg = BENCHMARK_CONFIG["nested_samplers"][key]
     counter = EvalCounter(target_obj)
     rstate = np.random.default_rng(BENCHMARK_CONFIG["seed"])
@@ -399,8 +430,10 @@ def _run_dynesty_benchmark(target_obj: Composite8DTarget, ref_samples: np.ndarra
     log_z = float(res.logz[-1])
     log_z_err = float(res.logzerr[-1])
     weights = res.importance_weights()
-    ess = float(1.0 / np.sum(weights ** 2))
-    eq_samples = res.samples_equal(rstate=np.random.default_rng(BENCHMARK_CONFIG["seed"]))
+    ess = float(1.0 / np.sum(weights**2))
+    eq_samples = res.samples_equal(
+        rstate=np.random.default_rng(BENCHMARK_CONFIG["seed"])
+    )
     post_metrics = _compute_posterior_metrics(eq_samples, ref_samples)
     bias = float(log_z - target_obj.log_z_true)
 
@@ -497,7 +530,9 @@ def _run_nessai_benchmark(target_obj: Composite8DTarget, ref_samples: np.ndarray
         log_z = float(fs.ns.log_evidence)
         log_z_err = float(fs.ns.log_evidence_error)
         post_struct = fs.posterior_samples
-        eq_samples = np.column_stack([post_struct[f"u{i}"] for i in range(target_obj.dim)])
+        eq_samples = np.column_stack(
+            [post_struct[f"u{i}"] for i in range(target_obj.dim)]
+        )
 
     post_metrics = _compute_posterior_metrics(eq_samples, ref_samples)
     bias = float(log_z - target_obj.log_z_true)
@@ -519,17 +554,7 @@ def _run_nessai_benchmark(target_obj: Composite8DTarget, ref_samples: np.ndarray
 
 
 def _plot_comparison_figure(results_dict, samples_dict, ref_samples, log_z_true):
-    plt.rcParams.update({
-        "font.size": 9.5,
-        "axes.titlesize": 10.5,
-        "axes.titleweight": "bold",
-        "axes.labelsize": 9.5,
-        "xtick.labelsize": 8.5,
-        "ytick.labelsize": 8.5,
-        "legend.fontsize": 7.8,
-        "axes.spines.top": False,
-        "axes.spines.right": False,
-    })
+    apply_paper_style()
 
     fig = plt.figure(figsize=(13.2, 9.8))
     gs = fig.add_gridspec(2, 2, hspace=0.33, wspace=0.25)
@@ -568,69 +593,109 @@ def _plot_comparison_figure(results_dict, samples_dict, ref_samples, log_z_true)
     for i, k in enumerate(order_keys):
         r = results_dict[k]
         ax_a.errorbar(
-            xp[i], r["log_z"], yerr=r["log_z_err"],
-            fmt=markers[k], color=colors[k], ms=7.5, capsize=4, lw=1.9,
+            xp[i],
+            r["log_z"],
+            yerr=r["log_z_err"],
+            fmt=markers[k],
+            color=colors[k],
+            ms=7.5,
+            capsize=4,
+            lw=1.9,
         )
-    ax_a.axhline(log_z_true, color="#111827", ls="--", lw=1.6, label=rf"Exact $\log Z_{{\mathrm{{true}}}} = {log_z_true:.4f}$")
-    ax_a.axhspan(log_z_true - 0.1, log_z_true + 0.1, color="#111827", alpha=0.07, label=r"$\pm 0.1$ band")
+    ax_a.axhline(
+        log_z_true,
+        color="#111827",
+        ls="--",
+        lw=1.6,
+        label=rf"Exact $\log Z_{{\mathrm{{true}}}} = {log_z_true:.4f}$",
+    )
     ax_a.set_xticks(xp)
-    ax_a.set_xticklabels([results_dict[k]["label"].replace(" (", "\n(") for k in order_keys], fontsize=7.6)
+    ax_a.set_xticklabels(
+        [
+            results_dict[k]["label"].replace("BASIS", "BASILAR").replace(" (", "\n(")
+            for k in order_keys
+        ],
+        fontsize=7.6,
+    )
     ax_a.set_ylabel(r"Estimated $\log \hat{Z}$")
-    ax_a.set_title("(a) 8D Evidence Accuracy vs. Exact Ground Truth")
     ax_a.legend(loc="lower left", frameon=True, framealpha=0.9)
     ax_a.grid(True, axis="y", alpha=0.25)
 
-    # Panel (b): Evidence Error vs Target Evaluations (Efficiency Pareto)
-    ax_b = fig.add_subplot(gs[0, 1])
-    ax_b.set_xscale("log")
-    ax_b.set_yscale("log")
-    for k in order_keys:
-        r = results_dict[k]
-        bias = max(r["abs_log_z_bias"], 1e-4)
-        se = r["log_z_err"]
-        ax_b.errorbar(
-            r["n_evals"], bias, yerr=[[min(se, 0.85 * bias)], [se]],
-            fmt=markers[k], color=colors[k], ms=8.0, capsize=3.5, lw=1.8,
-            label=f"{r['label']} ({r['n_evals']:,})",
-        )
-    ax_b.axhline(0.1, color="#9CA3AF", ls=":", lw=1.0)
-    ax_b.set_xlabel("Target Log-Likelihood Evaluations")
-    ax_b.set_ylabel(r"$|\log \hat{Z} - \log Z_{\mathrm{true}}|$")
-    ax_b.set_title("(b) Evidence Error vs. Likelihood Evaluation Budget")
-    ax_b.legend(loc="upper left", fontsize=7.3, frameon=True, framealpha=0.9)
-    ax_b.grid(True, which="both", alpha=0.25)
-
-    # Panel (c): Evaluations & Wall-Clock Runtime Comparison
-    ax_c = fig.add_subplot(gs[1, 0])
-    comp_keys = ["basis_psis_ris", "basis_bridge", "dynesty_rwalk", "dynesty_rslice", "nautilus", "nessai"]
+    # Panel (b): Evaluations & Wall-Clock Runtime Comparison
+    ax_c = fig.add_subplot(gs[0, 1])
+    comp_keys = [
+        "basis_psis_ris",
+        "basis_bridge",
+        "dynesty_rwalk",
+        "dynesty_rslice",
+        "nautilus",
+        "nessai",
+    ]
     xc = np.arange(len(comp_keys))
     evals_k = [results_dict[k]["n_evals"] / 1000.0 for k in comp_keys]
     times_s = [results_dict[k]["wall_time_s"] for k in comp_keys]
     w = 0.36
-    b1 = ax_c.bar(xc - w / 2, evals_k, width=w, color="#0072B2", alpha=0.88, label="Target evals (thousands)")
+    b1 = ax_c.bar(
+        xc - w / 2,
+        evals_k,
+        width=w,
+        color="#0072B2",
+        alpha=0.88,
+        label="Target evals (thousands)",
+    )
     ax_c2 = ax_c.twinx()
     ax_c2.spines["top"].set_visible(False)
-    b2 = ax_c2.bar(xc + w / 2, times_s, width=w, color="#D55E00", alpha=0.85, label="Wall-clock runtime [s]")
+    b2 = ax_c2.bar(
+        xc + w / 2,
+        times_s,
+        width=w,
+        color="#D55E00",
+        alpha=0.85,
+        label="Wall-clock runtime [s]",
+    )
 
     for bar, val in zip(b1, evals_k):
-        ax_c.text(bar.get_x() + bar.get_width() / 2, val * 1.03, f"{val:.1f}k", ha="center", va="bottom", fontsize=7.3, color="#0072B2")
+        ax_c.text(
+            bar.get_x() + bar.get_width() / 2,
+            val * 1.03,
+            f"{val:.1f}k",
+            ha="center",
+            va="bottom",
+            fontsize=7.3,
+            color="#0072B2",
+        )
     for bar, val in zip(b2, times_s):
-        ax_c2.text(bar.get_x() + bar.get_width() / 2, val * 1.03, f"{val:.1f}s", ha="center", va="bottom", fontsize=7.3, color="#D55E00")
+        ax_c2.text(
+            bar.get_x() + bar.get_width() / 2,
+            val * 1.03,
+            f"{val:.1f}s",
+            ha="center",
+            va="bottom",
+            fontsize=7.3,
+            color="#D55E00",
+        )
 
     ax_c.set_ylim(0.0, max(evals_k) * 1.20)
     ax_c2.set_ylim(0.0, max(times_s) * 1.20)
     ax_c.set_xticks(xc)
-    ax_c.set_xticklabels([results_dict[k]["label"].replace(" (", "\n(") for k in comp_keys], fontsize=7.4)
+    ax_c.set_xticklabels(
+        [
+            results_dict[k]["label"].replace("BASIS", "BASILAR").replace(" (", "\n(")
+            for k in comp_keys
+        ],
+        fontsize=7.4,
+    )
     ax_c.set_ylabel("Target Evaluations [thousands]", color="#0072B2")
-    ax_c2.set_ylabel("Wall-Clock Runtime [s]", color="#D55E00")
-    ax_c.set_title("(c) Target Evaluations & Runtime Comparison")
+    ax_c2.set_ylabel(r"Wall-Clock Runtime $[\mathrm{s}]$", color="#D55E00")
     h1, l1 = ax_c.get_legend_handles_labels()
     h2, l2 = ax_c2.get_legend_handles_labels()
-    ax_c.legend(h1 + h2, l1 + l2, loc="upper left", fontsize=7.6, frameon=True, framealpha=0.9)
+    ax_c.legend(
+        h1 + h2, l1 + l2, loc="upper left", fontsize=7.6, frameon=True, framealpha=0.9
+    )
     ax_c.grid(True, axis="y", alpha=0.22)
 
-    # Panel (d): 1D Marginal Posterior Overlays (u0 banana, u2 bimodal, u4 correlated)
-    sub_gs = gs[1, 1].subgridspec(1, 3, wspace=0.22)
+    # Panel (c): 1D Marginal Posterior Overlays (u0 banana, u2 bimodal, u4 correlated)
+    sub_gs = gs[1, :].subgridspec(1, 3, wspace=0.22)
     marginals = [
         (0, r"$u_0$ (Skewed Banana)", (0.0, 0.80)),
         (2, r"$u_2$ (Bimodal 65/35)", (0.0, 1.0)),
@@ -645,28 +710,37 @@ def _plot_comparison_figure(results_dict, samples_dict, ref_samples, log_z_true)
     for idx_m, (dim_idx, m_title, xlim) in enumerate(marginals):
         ax_m = fig.add_subplot(sub_gs[0, idx_m])
         bins = np.linspace(xlim[0], xlim[1], 34)
-        ax_m.hist(ref_samples[:, dim_idx], bins=bins, density=True, color="#E5E7EB", edgecolor="#9CA3AF", lw=0.6, label="Exact")
+        ax_m.hist(
+            ref_samples[:, dim_idx],
+            bins=bins,
+            density=True,
+            color="#E5E7EB",
+            edgecolor="#9CA3AF",
+            lw=0.6,
+            label="Exact",
+        )
         for skey, col, ls, lw, slbl in overlay_cfg:
             ax_m.hist(
-                samples_dict[skey][:, dim_idx], bins=bins, density=True,
-                histtype="step", color=col, ls=ls, lw=lw, label=slbl,
+                samples_dict[skey][:, dim_idx],
+                bins=bins,
+                density=True,
+                histtype="step",
+                color=col,
+                ls=ls,
+                lw=lw,
+                label=slbl,
             )
         ax_m.set_xlim(xlim)
         ax_m.set_yticks([])
         ax_m.set_xlabel(m_title, fontsize=8.3)
-        if idx_m == 1:
-            ax_m.set_title("(d) Marginal Posterior Recovery", fontsize=10.5, fontweight="bold", pad=10)
         if idx_m == 0:
             ax_m.legend(loc="upper right", fontsize=6.6, frameon=True, framealpha=0.9)
 
-    fig.suptitle(
-        "BASILAR vs. Nested Sampling on Non-Trivial 8D Composite Target",
-        fontsize=12.5, fontweight="bold", y=0.97,
-    )
-
     pdf_path = get_plot_path(OUTPUT_CATEGORY, "fig_basis_vs_nested_sampling.pdf")
     fig.savefig(pdf_path, bbox_inches="tight")
-    png_path = save_fig(fig, OUTPUT_CATEGORY, "fig_basis_vs_nested_sampling.png", dpi=300)
+    png_path = save_fig(
+        fig, OUTPUT_CATEGORY, "fig_basis_vs_nested_sampling.png", dpi=300
+    )
     return png_path, pdf_path
 
 
@@ -743,7 +817,9 @@ def test_evidence_and_posterior_vs_nested_sampling_8d():
     ):
         r = results[k]
         assert r["abs_log_z_bias"] < 0.35, f"{k} bias too large: {r['log_z_bias']:+.4f}"
-        assert r["max_mean_err"] < 0.05, f"{k} posterior mean error too large: {r['max_mean_err']:.4f}"
+        assert (
+            r["max_mean_err"] < 0.05
+        ), f"{k} posterior mean error too large: {r['max_mean_err']:.4f}"
 
     png_path, pdf_path = _plot_comparison_figure(
         results, samples_by_lib, ref_samples, target_obj.log_z_true

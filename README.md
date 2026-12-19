@@ -41,7 +41,13 @@ affects sampling efficiency rather than the target distribution.
 
 ## Installation
 
-From the project directory, install BASILAR in editable mode:
+Install BASILAR from PyPI:
+
+```bash
+pip install basilar
+```
+
+Or, from the project directory, install in editable mode for development:
 
 ```bash
 pip install -e .

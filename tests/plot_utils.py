@@ -14,6 +14,27 @@ import matplotlib.pyplot as plt
 OUTPUT_ROOT = os.path.join(os.path.dirname(__file__), "outputs")
 
 
+def apply_paper_style():
+    """Apply coherent Computer Modern serif and LaTeX-style mathtext rcParams."""
+    plt.rcParams.update({
+        "text.usetex": False,
+        "font.family": "serif",
+        "font.serif": ["cmr10", "DejaVu Serif", "Times New Roman"],
+        "mathtext.fontset": "cm",
+        "axes.formatter.use_mathtext": True,
+        "font.size": 10.0,
+        "axes.titlesize": 10.5,
+        "axes.labelsize": 10.5,
+        "xtick.labelsize": 9.0,
+        "ytick.labelsize": 9.0,
+        "legend.fontsize": 8.5,
+        "axes.spines.top": False,
+        "axes.spines.right": False,
+        "figure.dpi": 150,
+        "savefig.dpi": 300,
+    })
+
+
 def get_plot_path(category, filename):
     """Return a path under tests/outputs/<category>/<filename>, creating directories."""
     folder = os.path.join(OUTPUT_ROOT, category)
@@ -21,7 +42,7 @@ def get_plot_path(category, filename):
     return os.path.join(folder, filename)
 
 
-def save_fig(fig, category, filename, dpi=140):
+def save_fig(fig, category, filename, dpi=300):
     """Save figure tightly and close it, returning the output path."""
     path = get_plot_path(category, filename)
     fig.savefig(path, dpi=dpi, bbox_inches="tight")

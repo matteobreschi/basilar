@@ -1,19 +1,20 @@
 [build-system]
-requires = ["setuptools>=61.0.0", "wheel"]
+requires = ["setuptools>=77.0.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "basilar"
-version = "0.1.0"
+dynamic = ["version"]
 authors = [
-    { name = "BASILAR Developers" }
+    { name = "Matteo Breschi", email = "matteo.breschi@yahoo.it" }
 ]
 description = "Bayesian-Aitchisonian Sampler and Integrator with Log-surrogate Adaptive Regression"
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.9"
 classifiers = [
     "Programming Language :: Python :: 3",
-    "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
     "Topic :: Scientific/Engineering :: Mathematics",
 ]
@@ -37,6 +38,14 @@ test = [
     "pytest-cov>=3.0.0",
 ]
 
+[project.urls]
+Homepage = "https://github.com/matteobreschi/basilar"
+Repository = "https://github.com/matteobreschi/basilar"
+Issues = "https://github.com/matteobreschi/basilar/issues"
+
 [tool.setuptools.packages.find]
-where = ["src"]
+where = ["."]
 include = ["basilar*"]
+
+[tool.setuptools.dynamic]
+version = { attr = "basilar.__version__" }

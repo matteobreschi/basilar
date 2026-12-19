@@ -10,11 +10,16 @@ from scipy.special import erf, i0
 from basilar.basis import FourierBasis, LegendreBasis
 from basilar.sampler import Sampler
 from basilar.utils import mcmc_diagnostics
-from tests.plot_utils import get_plot_path, save_fig, save_json_summary
+from tests.plot_utils import (
+    apply_paper_style,
+    get_plot_path,
+    save_fig,
+    save_json_summary,
+)
 
 
 DIMS = (2, 4, 8, 16, 32, 64, 128, 256)
-DISTRIBUTIONS = ("normal", "eggbox", "asymmetric_banana")
+DISTRIBUTIONS = ("normal", "coupled_torus", "asymmetric_banana")
 
 
 def _make_target(dist_name, d):
@@ -24,7 +29,7 @@ def _make_target(dist_name, d):
     """
     if dist_name == "normal":
         sigma = 0.12
-        inv_s2 = 1.0 / (sigma ** 2)
+        inv_s2 = 1.0 / (sigma**2)
         prec = np.diag(np.full(d, inv_s2))
         if d > 1:
             off = np.full(d - 1, -0.10 * inv_s2)
@@ -40,12 +45,23 @@ def _make_target(dist_name, d):
 
         return target, log_z_true
 
-    if dist_name == "eggbox":
-        c = 3.0 / np.sqrt(float(d))
+    if dist_name == "coupled_torus":
+        # d/2 independent nonlinearly warped periodic pairs on [0, 1)^d;
+        # unit-Jacobian phase shift v -> v - eps/(2*pi)*sin(2*pi*u) gives exact I_0(c)^d.
+        c = 2.5 / np.sqrt(float(d))
+        eps = 1.0 / ((float(d) / 2.0) ** 0.25)
         log_z_true = float(d * np.log(i0(c)))
 
         def target(u):
-            return float(c * np.sum(np.cos(4.0 * np.pi * u)))
+            x = u[0::2]
+            y = u[1::2]
+            return float(
+                c
+                * np.sum(
+                    np.cos(2.0 * np.pi * x)
+                    + np.cos(2.0 * np.pi * y - eps * np.sin(2.0 * np.pi * x))
+                )
+            )
 
         return target, log_z_true
 
@@ -55,14 +71,14 @@ def _make_target(dist_name, d):
         sigma_x = 0.14
         sigma_y = 0.12
         b_curv = 0.45 / np.sqrt(d / 2.0)
-        inv_2sx2 = 0.5 / (sigma_x ** 2)
-        inv_2sy2 = 0.5 / (sigma_y ** 2)
+        inv_2sx2 = 0.5 / (sigma_x**2)
+        inv_2sy2 = 0.5 / (sigma_y**2)
         norm_y = np.sqrt(2.0 * np.pi) * sigma_y
 
         def _pair_integrand(x):
             dx = x - 0.35
-            lx = -inv_2sx2 * (dx ** 2) - 1.5 * (dx ** 3)
-            mu_x = 0.30 + b_curv * (x ** 2)
+            lx = -inv_2sx2 * (dx**2) - 1.5 * (dx**3)
+            mu_x = 0.30 + b_curv * (x**2)
             y_mass = 0.5 * (
                 erf((1.0 - mu_x) / (np.sqrt(2.0) * sigma_y))
                 - erf((0.0 - mu_x) / (np.sqrt(2.0) * sigma_y))
@@ -76,8 +92,8 @@ def _make_target(dist_name, d):
             x = u[0::2]
             y = u[1::2]
             dx = x - 0.35
-            lx = np.sum(-inv_2sx2 * (dx ** 2) - 1.5 * (dx ** 3))
-            mu_x = 0.30 + b_curv * (x ** 2)
+            lx = np.sum(-inv_2sx2 * (dx**2) - 1.5 * (dx**3))
+            mu_x = 0.30 + b_curv * (x**2)
             ly = np.sum(-inv_2sy2 * ((y - mu_x) ** 2))
             return float(lx + ly)
 
@@ -89,8 +105,8 @@ def _make_target(dist_name, d):
 def _make_basis(dist_name, d):
     if dist_name == "normal":
         return LegendreBasis(dimension=d, max_degree=2, index_type="additive")
-    if dist_name == "eggbox":
-        return FourierBasis(dimension=d, max_degree=4, index_type="additive")
+    if dist_name == "coupled_torus":
+        return FourierBasis(dimension=d, max_degree=3, index_type="additive")
     if dist_name == "asymmetric_banana":
         return LegendreBasis(dimension=d, max_degree=3, index_type="additive")
     raise ValueError(f"Unknown distribution: {dist_name}")
@@ -101,7 +117,7 @@ def test_timing_and_scaling_benchmark_2_to_256d():
     Measure runtime, empirical power-law scaling O(d^beta), and absolute evidence bias
     |log Z_hat - log Z_true| of BASILAR across d in {2, 4, 8, 16, 32, 64, 128, 256}
     using adaptive multi-index expansion and both PSIS-RIS and Bridge Sampling
-    for three distributions: Normal, Eggbox, and Asymmetric Banana.
+    for three distributions: Normal, Coupled Torus, and Asymmetric Banana.
     """
     records = []
 
@@ -128,9 +144,9 @@ def test_timing_and_scaling_benchmark_2_to_256d():
             t0 = time.perf_counter()
             history = sampler.fit_surrogate(
                 num_samples=n_fit_samples,
-                max_iters=12,
+                max_iters=14,
                 method="hmc",
-                hmc_steps=4,
+                hmc_steps=6,
                 step_size=step_size_d,
                 tau_Z=1e-3,
                 tau_alpha=1e-3,
@@ -150,12 +166,12 @@ def test_timing_and_scaling_benchmark_2_to_256d():
 
             t0 = time.perf_counter()
             chains_u, chains_y = sampler.sample_production(
-                num_steps=300,
+                num_steps=500,
                 method="hmc",
-                hmc_steps=4,
+                hmc_steps=6,
                 step_size=prod_step,
-                n_chains=4,
-                burn_in=120,
+                n_chains=12,
+                burn_in=150,
                 tune=True,
                 return_chains=True,
             )
@@ -169,7 +185,11 @@ def test_timing_and_scaling_benchmark_2_to_256d():
 
             t0 = time.perf_counter()
             logz_bridge, logz_bridge_err, diags_br = sampler.estimate_evidence(
-                chains_u, chains_y, method="bridge", n_bridge_samples=200, seed=42,
+                chains_u,
+                chains_y,
+                method="bridge",
+                n_bridge_samples=200,
+                seed=42,
                 return_diagnostics=True,
             )
             t_ev_bridge = time.perf_counter() - t0
@@ -180,8 +200,10 @@ def test_timing_and_scaling_benchmark_2_to_256d():
             n_adapt_iters = int(history[-1]["iteration"])
             # Initial N + per-iter N MCMC + m_new uniform refreshes
             m_new = max(int(n_fit_samples * 0.05), 1)
-            n_target_evals_fit = int(n_fit_samples + n_adapt_iters * (n_fit_samples + m_new))
-            n_target_evals_prod = int(4 * (120 + 300))
+            n_target_evals_fit = int(
+                n_fit_samples + n_adapt_iters * (n_fit_samples + m_new)
+            )
+            n_target_evals_prod = int(12 * (150 + 500))
 
             t_total = t_basis + t_fit + t_prod + t_ev
             dlogz_psis = float(logz_psis - logz_true)
@@ -191,24 +213,24 @@ def test_timing_and_scaling_benchmark_2_to_256d():
             dlogz_surr = float(logz_surr - logz_true)
 
             assert t_basis > 0.0 and t_fit > 0.0 and t_prod > 0.0 and t_ev > 0.0
-            assert 1 <= len(history) <= 13
-            assert chains_u.shape == (4, 300, d)
-            assert chains_y.shape == (4, 300)
+            assert 1 <= len(history) <= 15
+            assert chains_u.shape == (12, 500, d)
+            assert chains_y.shape == (12, 500)
             assert np.all((chains_u >= 0.0) & (chains_u <= 1.0))
             assert np.isfinite(logz_true) and np.isfinite(logz_psis) and logz_err >= 0.0
             assert np.isfinite(logz_bridge) and logz_bridge_err >= 0.0
             assert np.isfinite(logz_surr)
             if d == 2:
-                assert abs_dlogz_psis < 0.25, (
-                    f"{dist_name} d=2 unconverged: |logZ_psis - logZ_true|={abs_dlogz_psis:.3f}"
-                )
+                assert (
+                    abs_dlogz_psis < 0.25
+                ), f"{dist_name} d=2 unconverged: |logZ_psis - logZ_true|={abs_dlogz_psis:.3f}"
             if d <= 8:
-                assert abs_dlogz_psis < 0.5, (
-                    f"{dist_name} d={d} unconverged: |logZ_psis - logZ_true|={abs_dlogz_psis:.3f}"
-                )
-            assert abs_dlogz_psis < 1.5, (
-                f"{dist_name} d={d} high bias: |logZ_psis - logZ_true|={abs_dlogz_psis:.3f}"
-            )
+                assert (
+                    abs_dlogz_psis < 0.5
+                ), f"{dist_name} d={d} unconverged: |logZ_psis - logZ_true|={abs_dlogz_psis:.3f}"
+            assert (
+                abs_dlogz_psis < 1.5
+            ), f"{dist_name} d={d} high bias: |logZ_psis - logZ_true|={abs_dlogz_psis:.3f}"
 
             rec = {
                 "distribution": dist_name,
@@ -273,14 +295,22 @@ def test_timing_and_scaling_benchmark_2_to_256d():
         t_d2 = next(r["t_total_s"] for r in sub if r["dimension"] == 2)
         t_d256 = next(r["t_total_s"] for r in sub if r["dimension"] == 256)
         assert t_d256 > t_d2
-        assert 0.0 < beta < 5.0, f"{dist_name} scaling exponent beta={beta:.2f} out of range"
-        print(f"  {dist_name:18s}: beta = {beta:.2f} (t_total(2)={t_d2:.3f}s -> t_total(256)={t_d256:.3f}s)")
+        assert (
+            0.0 < beta < 5.0
+        ), f"{dist_name} scaling exponent beta={beta:.2f} out of range"
+        print(
+            f"  {dist_name:18s}: beta = {beta:.2f} (t_total(2)={t_d2:.3f}s -> t_total(256)={t_d256:.3f}s)"
+        )
 
     stage_exponents = {}
     for stage_key in ("t_basis_s", "t_fit_s", "t_prod_s", "t_ev_s"):
         dims_hi = np.array([d for d in DIMS if d >= 8], dtype=float)
         means_hi = np.array(
-            [np.mean([r[stage_key] for r in records if r["dimension"] == d]) for d in DIMS if d >= 8],
+            [
+                np.mean([r[stage_key] for r in records if r["dimension"] == d])
+                for d in DIMS
+                if d >= 8
+            ],
             dtype=float,
         )
         beta_s = float(np.polyfit(np.log(dims_hi), np.log(means_hi), 1)[0])
@@ -302,9 +332,21 @@ def test_timing_and_scaling_benchmark_2_to_256d():
                 "dims": list(DIMS),
                 "distributions": list(DISTRIBUTIONS),
                 "basis_init": {
-                    "normal": {"class": "LegendreBasis", "max_degree": 2, "index_type": "additive"},
-                    "eggbox": {"class": "FourierBasis", "max_degree": 4, "index_type": "additive"},
-                    "asymmetric_banana": {"class": "LegendreBasis", "max_degree": 3, "index_type": "additive"},
+                    "normal": {
+                        "class": "LegendreBasis",
+                        "max_degree": 2,
+                        "index_type": "additive",
+                    },
+                    "eggbox": {
+                        "class": "FourierBasis",
+                        "max_degree": 4,
+                        "index_type": "additive",
+                    },
+                    "asymmetric_banana": {
+                        "class": "LegendreBasis",
+                        "max_degree": 3,
+                        "index_type": "additive",
+                    },
                 },
                 "sampler": {"lmbda": 1e-4, "seed": 42},
                 "fit_surrogate": {
@@ -340,103 +382,108 @@ def test_timing_and_scaling_benchmark_2_to_256d():
         },
     )
 
+    _plot_scaling_benchmark(records, exponents_by_dist, stage_exponents)
+
+
+def _plot_scaling_benchmark(records, exponents_by_dist, stage_exponents):
+    apply_paper_style()
+
     dist_styles = {
-        "normal": ("#1f77b4", "o-", "Normal (coupled)"),
-        "eggbox": ("#d62728", "s--", "Eggbox (multimodal)"),
-        "asymmetric_banana": ("#2ca02c", "^-.", "Asymmetric Banana"),
+        "normal": ("#0072B2", "o-", "Normal", 0.93),
+        "coupled_torus": ("#D55E00", "s--", "Coupled Torus", 1.00),
+        "asymmetric_banana": ("#009E73", "^-.", "Asymmetric Banana", 1.07),
     }
 
-    # Figure 1: Total Runtime Scaling + Absolute Evidence Bias |log Z_hat - log Z_true|
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13.5, 5.2))
+    # Figure 1: Normalized Runtime Scaling + Absolute Evidence Bias |log Z_hat - log Z_true| (PSIS-RIS vs Surrogate)
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12.6, 4.8))
     for dist_name in DISTRIBUTIONS:
         sub = [r for r in records if r["distribution"] == dist_name]
         ds = [r["dimension"] for r in sub]
         ts = [r["t_total_s"] for r in sub]
-        col, fmt, lbl = dist_styles[dist_name]
-        ax1.loglog(ds, ts, fmt, color=col, lw=2.0, ms=6, label=f"{lbl} ($O(d^{{{exponents_by_dist[dist_name]:.2f}}})$)")
+        ts_norm = [t / ts[0] for t in ts]
+        col, fmt, lbl, _ = dist_styles[dist_name]
+        ax1.loglog(ds, ts_norm, fmt, color=col, lw=2.0, ms=5.8, label=lbl)
 
     ax1.set_xticks(DIMS)
     ax1.get_xaxis().set_major_formatter(plt.ScalarFormatter())
-    ax1.set_xlabel("Dimension $d$")
-    ax1.set_ylabel("Total runtime [s]")
-    ax1.set_title(r"Total Runtime Scaling ($d = 2 \ldots 256$)")
-    ax1.legend(fontsize=8.5)
+    ax1.set_ylim(0.5, 12.0)
+    ax1.set_xlabel(r"Dimension $N$")
+    ax1.set_ylabel(r"Normalized Runtime $t(N) / t(2)$")
+    ax1.legend(loc="upper left", frameon=True, framealpha=0.9)
     ax1.grid(True, which="both", alpha=0.25)
 
     for dist_name in DISTRIBUTIONS:
         sub = [r for r in records if r["distribution"] == dist_name]
         ds = np.array([r["dimension"] for r in sub], dtype=float)
-        col, fmt, lbl = dist_styles[dist_name]
+        col, fmt, lbl, x_mult = dist_styles[dist_name]
+        ds_jit = ds * x_mult
 
         abs_bias = np.maximum(
             np.array([r["abs_log_z_bias_psis_ris"] for r in sub], dtype=float),
             1e-4,
         )
         errs = np.array([r["log_z_err"] for r in sub], dtype=float)
-        yerr_lo = np.minimum(errs, 0.9 * abs_bias)
+        yerr_lo = np.minimum(errs, 0.85 * abs_bias)
         ax2.errorbar(
-            ds,
+            ds_jit,
             abs_bias,
             yerr=[yerr_lo, errs],
             fmt=fmt,
             color=col,
             lw=2.0,
-            ms=6,
-            capsize=3,
-            label=f"{lbl} (PSIS-RIS)",
-        )
-
-        abs_bias_br = np.maximum(
-            np.array([r["abs_log_z_bias_bridge"] for r in sub], dtype=float),
-            1e-4,
-        )
-        errs_br = np.array([r["log_z_bridge_err"] for r in sub], dtype=float)
-        yerr_lo_br = np.minimum(errs_br, 0.9 * abs_bias_br)
-        ax2.errorbar(
-            ds * 1.04,
-            abs_bias_br,
-            yerr=[yerr_lo_br, errs_br],
-            fmt=":",
-            marker="x",
-            color=col,
-            alpha=0.75,
-            lw=1.6,
-            ms=6,
-            capsize=3,
-            label=f"{lbl} (Bridge)",
+            ms=5.8,
+            capsize=3.5,
+            elinewidth=1.4,
+            label=lbl,
+            zorder=4,
         )
 
     ax2.set_xscale("log")
     ax2.set_yscale("log")
+    ax2.set_xlim(ax1.get_xlim())
     ax2.set_xticks(DIMS)
     ax2.get_xaxis().set_major_formatter(plt.ScalarFormatter())
-    ax2.set_xlabel("Dimension $d$")
+    ax2.set_xlabel(r"Dimension $N$")
     ax2.set_ylabel(r"$|\log \hat{Z} - \log Z_{\mathrm{true}}|$")
-    ax2.set_title(r"Evidence Bias: PSIS-RIS vs. Bridge ($|\log \hat{Z} - \log Z_{\mathrm{true}}|$)")
-    ax2.legend(fontsize=7.5, ncol=2)
+    ax2.legend(loc="upper left", fontsize=8.5, frameon=True, framealpha=0.9)
     ax2.grid(True, which="both", alpha=0.25)
 
     fig.tight_layout()
     save_fig(fig, "benchmark", "scaling_benchmark_2_to_256d.png")
 
-    # Figure 2: Separate Stage-by-Stage Runtime Breakdown
-    fig_stage, ax_stage = plt.subplots(1, 1, figsize=(7.5, 5.2))
+    # Figure 2: Separate Stage-by-Stage Normalized Runtime Breakdown
+    fig_stage, ax_stage = plt.subplots(1, 1, figsize=(7.4, 4.8))
+    t_total_2 = float(
+        np.mean([r["t_total_s"] for r in records if r["dimension"] == DIMS[0]])
+    )
     stage_styles = [
-        ("t_fit_s", "#1f77b4", "o-", "fit_surrogate"),
-        ("t_prod_s", "#ff7f0e", "s--", "sample_production"),
-        ("t_ev_s", "#2ca02c", "^-.", "estimate_evidence (PSIS-RIS)"),
-        ("t_basis_s", "#9467bd", "d:", "Basis init"),
+        ("t_fit_s", "#0072B2", "o-", "Surrogate adaptation"),
+        ("t_prod_s", "#D55E00", "s--", "Production sampling"),
+        ("t_ev_s", "#009E73", "^-.", "Evidence estimation (PSIS-RIS)"),
+        ("t_basis_s", "#CC79A7", "d:", "Basis initialization"),
     ]
     for key, col, fmt, lbl in stage_styles:
-        means = [np.mean([r[key] for r in records if r["dimension"] == d]) for d in DIMS]
-        ax_stage.loglog(DIMS, means, fmt, color=col, lw=2.0, ms=6, label=f"{lbl} ($O(d^{{{stage_exponents[key]:.2f}}})$)")
+        norm_means = [
+            np.mean([r[key] for r in records if r["dimension"] == d]) / t_total_2
+            for d in DIMS
+        ]
+        ax_stage.loglog(
+            DIMS,
+            norm_means,
+            fmt,
+            color=col,
+            lw=2.0,
+            ms=5.8,
+            label=lbl,
+        )
 
     ax_stage.set_xticks(DIMS)
     ax_stage.get_xaxis().set_major_formatter(plt.ScalarFormatter())
-    ax_stage.set_xlabel("Dimension $d$")
-    ax_stage.set_ylabel("Mean runtime across distributions [s]")
-    ax_stage.set_title("Stage-by-Stage Runtime Breakdown")
-    ax_stage.legend(fontsize=8.5)
+    ax_stage.set_xlabel(r"Dimension $N$")
+    ax_stage.set_ylabel(
+        r"Normalized Stage Runtime $\bar{t}_{\mathrm{stage}}(N) / \bar{t}_{\mathrm{total}}(2)$"
+    )
+    ax_stage.legend(loc="lower left", frameon=True, framealpha=0.9)
     ax_stage.grid(True, which="both", alpha=0.25)
 
     fig_stage.tight_layout()

@@ -11,7 +11,7 @@ from basilar.basis import FourierBasis, LegendreBasis
 from basilar.parallel import get_available_cpus, get_physical_cpu_count
 from basilar.sampler import Sampler
 from basilar.utils import mcmc_diagnostics
-from tests.plot_utils import get_plot_path, save_fig, save_json_summary
+from tests.plot_utils import apply_paper_style, get_plot_path, save_fig, save_json_summary
 
 
 OUTPUT_CATEGORY = "scaling_multiprocessing"
@@ -680,17 +680,7 @@ def _run_multiprocessing_scaling():
 
 
 def _apply_pub_style():
-    plt.rcParams.update({
-        "font.size": 9.5,
-        "axes.titlesize": 10.5,
-        "axes.titleweight": "bold",
-        "axes.labelsize": 9.5,
-        "xtick.labelsize": 8.5,
-        "ytick.labelsize": 8.5,
-        "legend.fontsize": 8.0,
-        "axes.spines.top": False,
-        "axes.spines.right": False,
-    })
+    apply_paper_style()
 
 
 def _save_dual_fig(fig, stem):
@@ -725,14 +715,13 @@ def _plot_all_paper_figures(dim_res, mp_res):
         col, fmt, lbl = dist_styles[dist_name]
         ax1.loglog(
             ns, ts, fmt, color=col, lw=2.0, ms=5.8,
-            label=f"{lbl} ($O(N^{{{exps_dist[dist_name]:.2f}}})$)",
+            label=rf"{lbl} ($\mathcal{{O}}(N^{{{exps_dist[dist_name]:.2f}}})$)",
         )
 
     ax1.set_xticks(dims)
     ax1.get_xaxis().set_major_formatter(plt.ScalarFormatter())
-    ax1.set_xlabel("Dimension $N$")
-    ax1.set_ylabel("Total Wall-Clock Runtime [s]")
-    ax1.set_title("(a) Total Runtime Across Dimensions ($N = 2 \\ldots 256$)")
+    ax1.set_xlabel(r"Dimension $N$")
+    ax1.set_ylabel(r"Total Wall-Clock Runtime $[\mathrm{s}]$")
     ax1.legend(loc="upper left", frameon=True, framealpha=0.9)
     ax1.grid(True, which="both", alpha=0.25)
 
@@ -760,9 +749,8 @@ def _plot_all_paper_figures(dim_res, mp_res):
     ax2.set_xlim(ax1.get_xlim())
     ax2.set_xticks(dims)
     ax2.get_xaxis().set_major_formatter(plt.ScalarFormatter())
-    ax2.set_xlabel("Dimension $N$")
+    ax2.set_xlabel(r"Dimension $N$")
     ax2.set_ylabel(r"$|\log \hat{Z} - \log Z_{\mathrm{true}}|$")
-    ax2.set_title("(b) Evidence Error Across Dimensions (PSIS-RIS vs. Surrogate)")
     ax2.legend(loc="upper left", fontsize=7.4, ncol=2, frameon=True, framealpha=0.9)
     ax2.grid(True, which="both", alpha=0.25)
 
@@ -790,7 +778,7 @@ def _plot_all_paper_figures(dim_res, mp_res):
 
         ax_mp.plot(
             ps, [r["speedup_total"] for r in recs], fmt, color=col, lw=2.1, ms=6.2,
-            label=f"{lbl} ({eval_ms:.1f} ms/eval, $f_{{\\mathrm{{par}}}}={f_tot:.2f}$)",
+            label=f"{lbl} ({eval_ms:.1f} ms/eval, $f_{{\\mathrm{{total}}}}={f_tot:.2f}$)",
         )
 
     ax_mp.plot(
@@ -810,7 +798,6 @@ def _plot_all_paper_figures(dim_res, mp_res):
     ax_mp.set_xticks(ps)
     ax_mp.set_xlabel(r"Worker Processes ($n_{\mathrm{jobs}}$)")
     ax_mp.set_ylabel(r"End-to-End Speedup $S(p) = T(1)/T(p)$")
-    ax_mp.set_title(f"Multiprocessing Speedup ($N={mp_dim}$, {mp_chains} Chains)")
     ax_mp.legend(loc="upper left", fontsize=8.0, frameon=True, framealpha=0.9)
     ax_mp.grid(True, alpha=0.25)
 
@@ -843,9 +830,8 @@ def _plot_all_paper_figures(dim_res, mp_res):
         )
     ax_ov.set_xticks(dims)
     ax_ov.get_xaxis().set_major_formatter(plt.ScalarFormatter())
-    ax_ov.set_xlabel("Dimension $N$")
-    ax_ov.set_ylabel("Mean Wall-Clock Runtime [s]")
-    ax_ov.set_title("(a) Overall Runtime Breakdown by Stage")
+    ax_ov.set_xlabel(r"Dimension $N$")
+    ax_ov.set_ylabel(r"Mean Wall-Clock Runtime $[\mathrm{s}]$")
     ax_ov.legend(loc="lower right", frameon=True, framealpha=0.9)
     ax_ov.grid(True, which="both", alpha=0.25)
 
@@ -870,9 +856,8 @@ def _plot_all_paper_figures(dim_res, mp_res):
     ax_pct.set_ylim(0.0, 108.0)
     ax_pct.set_xticks(x_pos)
     ax_pct.set_xticklabels([str(d) for d in dims])
-    ax_pct.set_xlabel("Dimension $N$")
-    ax_pct.set_ylabel("Share of Total Runtime [%]")
-    ax_pct.set_title("(b) Stage Runtime Share Across Dimensions [%]")
+    ax_pct.set_xlabel(r"Dimension $N$")
+    ax_pct.set_ylabel(r"Share of Total Runtime $[\%]$")
     ax_pct.legend(loc="upper right", ncol=2, fontsize=7.6, frameon=True, framealpha=0.9)
     ax_pct.grid(True, axis="y", alpha=0.25)
 

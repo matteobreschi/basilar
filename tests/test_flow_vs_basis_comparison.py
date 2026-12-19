@@ -7,7 +7,7 @@ from scipy.stats import wasserstein_distance
 
 from basilar import FlowSurrogate, LegendreBasis, Sampler
 from basilar.utils import mcmc_diagnostics
-from tests.plot_utils import save_fig, save_json_summary
+from tests.plot_utils import apply_paper_style, get_plot_path, save_fig, save_json_summary
 from tests.test_nested_sampling_comparison import (
     Composite8DTarget,
     EvalCounter,
@@ -274,31 +274,51 @@ def test_flow_vs_basis_comparison():
         {"composite_8d": results_8d, "banana_16d": results_16d},
     )
 
-    # Plot summary figure
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12, 4.5), dpi=140)
-    labels = [results_8d[k]["name"] for k in results_8d]
+    _plot_flow_vs_basis_summary(results_8d)
+
+
+def _plot_flow_vs_basis_summary(results_8d):
+    apply_paper_style()
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12.2, 4.6))
+    keys = [k for k in results_8d.keys() if k != "flow_u_hmc"]
+    label_map = {
+        "basis_hc": "Basis (HC + Adaptive)",
+        "flow_hybrid": "Flow (Hybrid)",
+        "flow_plus_z_basis": r"Flow + $z$-Basis",
+    }
+    labels = [label_map.get(k, results_8d[k]["name"]) for k in keys]
     x = np.arange(len(labels))
-    w1 = [results_8d[k]["posterior"]["mean_wasserstein_1d"] for k in results_8d]
-    bm = [results_8d[k]["posterior"]["bimodal_mode1_fraction"] for k in results_8d]
-    bias_br = [results_8d[k]["evidence"]["bridge"]["abs_bias"] for k in results_8d]
-    bias_ris = [results_8d[k]["evidence"]["psis_ris"]["abs_bias"] for k in results_8d]
+    w1 = [results_8d[k]["posterior"]["mean_wasserstein_1d"] for k in keys]
+    t_wall = [results_8d[k]["evidence"]["psis_ris"]["total_wall_time_s"] for k in keys]
+    bias_br = [results_8d[k]["evidence"]["bridge"]["abs_bias"] for k in keys]
+    bias_ris = [results_8d[k]["evidence"]["psis_ris"]["abs_bias"] for k in keys]
 
-    ax1.bar(x - 0.18, bias_ris, width=0.35, label="|logZ_PSIS-RIS - true|")
-    ax1.bar(x + 0.18, bias_br, width=0.35, label="|logZ_Bridge - true|")
+    ax1.bar(x - 0.18, bias_ris, width=0.35, color="#0072B2", alpha=0.88, label="PSIS-RIS")
+    ax1.bar(x + 0.18, bias_br, width=0.35, color="#009E73", alpha=0.88, label="Bridge")
+    ax1.set_yscale("log")
+    ax1.set_ylim(3e-3, 4e-1)
     ax1.set_xticks(x)
-    ax1.set_xticklabels(labels, rotation=18, ha="right", fontsize=8)
-    ax1.set_ylabel("Absolute Evidence Bias (nats)")
-    ax1.set_title("Composite 8D Evidence Accuracy")
-    ax1.legend(fontsize=8)
+    ax1.set_xticklabels(labels, rotation=15, ha="right")
+    ax1.set_ylabel(r"$|\log \hat{Z} - \log Z_{\mathrm{true}}|$")
+    ax1.legend(loc="upper right", frameon=True, framealpha=0.9)
+    ax1.grid(True, which="both", axis="y", alpha=0.25)
 
-    ax2.bar(x - 0.18, w1, width=0.35, label="Mean 1D Wasserstein")
-    ax2.axhline(0.0, color="gray", lw=0.5)
+    b_w1 = ax2.bar(x - 0.18, w1, width=0.35, color="#0072B2", alpha=0.88, label=r"Mean 1D $W_1$")
     ax2_r = ax2.twinx()
-    ax2_r.plot(x, bm, "o--", color="#d62728", label="Mode-1 fraction (true=0.65)")
-    ax2_r.axhline(0.65, color="#d62728", ls=":", lw=1.0)
+    ax2_r.spines["top"].set_visible(False)
+    b_tm = ax2_r.bar(x + 0.18, t_wall, width=0.35, color="#D55E00", alpha=0.85, label=r"Wall-Clock Time $[\mathrm{s}]$")
+    ax2.set_ylim(0.0, max(w1) * 1.22)
+    ax2_r.set_ylim(0.0, max(t_wall) * 1.22)
     ax2.set_xticks(x)
-    ax2.set_xticklabels(labels, rotation=18, ha="right", fontsize=8)
-    ax2.set_ylabel("Mean 1D Wasserstein")
-    ax2_r.set_ylabel("Bimodal Mode-1 Fraction")
-    ax2.set_title("Composite 8D Posterior Fidelity")
-    save_fig(fig, "flow_comparison", "flow_vs_basis_summary.png")
+    ax2.set_xticklabels(labels, rotation=15, ha="right")
+    ax2.set_ylabel(r"Mean 1D Wasserstein $W_1$", color="#0072B2")
+    ax2_r.set_ylabel(r"Total Wall-Clock Time $[\mathrm{s}]$", color="#D55E00")
+    h1, l1 = ax2.get_legend_handles_labels()
+    h2, l2 = ax2_r.get_legend_handles_labels()
+    ax2.legend(h1 + h2, l1 + l2, loc="upper left", frameon=True, framealpha=0.9)
+    ax2.grid(True, axis="y", alpha=0.25)
+
+    fig.tight_layout()
+    pdf_path = get_plot_path("flow_comparison", "flow_vs_basis_summary.pdf")
+    fig.savefig(pdf_path, bbox_inches="tight")
+    save_fig(fig, "flow_comparison", "flow_vs_basis_summary.png", dpi=300)
