@@ -1065,6 +1065,306 @@ class Sampler:
         y_next[acc_mask] = y_prop[acc_mask]
         return U_next, y_next, float(np.mean(acc_mask))
 
+    def assess_multimodality(self, samples=None, n_probe=512, barrier_points=17):
+        """
+        Estimate the level of multimodality of the frozen surrogate (with zero
+        extra target evaluations) and calibrate a recommended DE-MC jump
+        probability `recommended_de_prob` in [0.0, 0.35] for production sampling.
+
+        Combines three scale-invariant signals:
+          - Effective mode count K_eff = exp(-sum_k w_k log w_k)
+          - Minimum inter-mode separation s_sep (Mahalanobis or normalized Euclidean)
+          - Maximum surrogate barrier depth Delta L along straight segments between modes
+
+        Returns:
+            dict with keys: `is_multimodal`, `n_modes`, `k_eff`, `min_separation`,
+            `barrier_depth`, `score`, `recommended_de_prob`, `modes`.
+        """
+        dim = self.dimension
+        modes_u = []
+        mode_log_w = []
+        mode_scales = []
+
+        # 1. Preferred: smooth surrogate multi-start Laplace modes (0 target evals)
+        if hasattr(self.surrogate, "_build_laplace_mixture"):
+            try:
+                comps, _ = self.surrogate._build_laplace_mixture(n_probe=n_probe)
+                for um, l_chol, _, _, log_zw in comps:
+                    modes_u.append(np.asarray(um, dtype=float))
+                    mode_log_w.append(float(log_zw))
+                    cov_diag_sum = float(np.sum(l_chol * l_chol))
+                    mode_scales.append(max(math.sqrt(max(cov_diag_sum, 1e-12)), 1e-3))
+            except Exception:
+                modes_u = []
+
+        # 2. Fallback: greedy peak clustering on supplied or adaptation-pool samples
+        if len(modes_u) == 0:
+            if samples is None and len(self.history) > 0:
+                samples = self.history[-1]["samples"]
+            if samples is not None:
+                u_arr = np.asarray(samples, dtype=float).reshape(-1, dim)
+                if len(u_arr) > 0:
+                    y_arr = np.asarray(self.surrogate.evaluate(u_arr), dtype=float).ravel()
+                    order = np.argsort(y_arr)[::-1]
+                    merge_r = 0.12 * math.sqrt(dim)
+                    counts = []
+                    for idx in order:
+                        cand = u_arr[idx]
+                        matched = False
+                        for k_i, um in enumerate(modes_u):
+                            if float(np.linalg.norm(cand - um)) <= merge_r:
+                                counts[k_i] += 1
+                                matched = True
+                                break
+                        if not matched:
+                            modes_u.append(cand.copy())
+                            counts.append(1)
+                        if len(modes_u) >= 6:
+                            break
+                    total_c = float(sum(counts))
+                    mode_log_w = [math.log(max(c, 1) / total_c) for c in counts]
+                    mode_scales = [0.05 * math.sqrt(dim)] * len(modes_u)
+
+        n_modes = len(modes_u)
+        if n_modes <= 1:
+            return {
+                "is_multimodal": False,
+                "n_modes": int(n_modes),
+                "k_eff": 1.0,
+                "min_separation": 0.0,
+                "barrier_depth": 0.0,
+                "score": 0.0,
+                "recommended_de_prob": 0.0,
+                "modes": [u.tolist() for u in modes_u],
+            }
+
+        # Effective mode count K_eff from normalized mode masses
+        lw = np.asarray(mode_log_w, dtype=float)
+        lw_norm = lw - float(np.max(lw))
+        w = np.exp(lw_norm)
+        w /= np.sum(w)
+        entropy = -float(np.sum(w * np.log(np.maximum(w, 1e-15))))
+        k_eff = float(math.exp(entropy))
+
+        # Pairwise separation & surrogate barrier depth (zero target evaluations)
+        ts = np.linspace(0.0, 1.0, max(5, int(barrier_points)))[1:-1]
+        mode_vals = np.asarray(
+            [float(self.surrogate.evaluate(u)) for u in modes_u], dtype=float
+        )
+        min_sep = float("inf")
+        max_barrier = 0.0
+        for i in range(n_modes):
+            for j in range(i + 1, n_modes):
+                dist = float(np.linalg.norm(modes_u[i] - modes_u[j]))
+                scale_ij = math.sqrt(
+                    0.5 * (mode_scales[i] ** 2 + mode_scales[j] ** 2)
+                )
+                min_sep = min(min_sep, dist / max(scale_ij, 1e-6))
+                seg = (
+                    (1.0 - ts[:, np.newaxis]) * modes_u[i][np.newaxis, :]
+                    + ts[:, np.newaxis] * modes_u[j][np.newaxis, :]
+                )
+                seg_vals = np.asarray(self.surrogate.evaluate(seg), dtype=float).ravel()
+                valley = float(np.min(seg_vals))
+                barrier_ij = max(0.0, min(mode_vals[i], mode_vals[j]) - valley)
+                max_barrier = max(max_barrier, barrier_ij)
+
+        if not math.isfinite(min_sep):
+            min_sep = 0.0
+
+        f_k = max(0.0, 1.0 - 1.0 / max(k_eff, 1.0))
+        f_b = max_barrier / (max_barrier + 6.0) if max_barrier > 0.0 else 0.0
+        score = float(np.clip(f_k * f_b, 0.0, 1.0))
+        is_multi = bool(n_modes >= 2 and max_barrier >= 1.5)
+        rec_p_de = (
+            float(np.clip(0.10 + 0.30 * score, 0.10, 0.35)) if is_multi else 0.0
+        )
+
+        return {
+            "is_multimodal": is_multi,
+            "n_modes": int(n_modes),
+            "k_eff": k_eff,
+            "min_separation": float(min_sep),
+            "barrier_depth": float(max_barrier),
+            "score": score,
+            "recommended_de_prob": rec_p_de,
+            "modes": [u.tolist() for u in modes_u],
+        }
+
+    def _run_production_ensemble_demc(
+        self,
+        initial_states,
+        method,
+        proposal_std,
+        hmc_steps,
+        step_size,
+        mass_diag,
+        num_steps,
+        burn_in,
+        thinning,
+        tune,
+        de_jump_prob,
+        n_jobs,
+        rng,
+        pool=None,
+    ):
+        """
+        Lock-step production ensemble mixing local exact MH steps with
+        cross-chain DE-MC global mode jumps at fixed probability `de_jump_prob`.
+        Preserves the exact target posterior strictly because the surrogate and
+        `de_jump_prob` are frozen before step 0.
+        """
+        n_chains = len(initial_states)
+        dim = self.dimension
+        is_flow = bool(getattr(self.surrogate, "is_normalized_density", False))
+        snap_arg = self.surrogate.get_snapshot() if is_flow else self.surrogate.basis
+        alpha_arg = None if is_flow else self.surrogate.alpha
+        boundaries = getattr(self.prior, "boundaries", None)
+
+        U_ens = np.asarray(initial_states, dtype=float).copy()
+        y_ens = self._evaluate_target_batch(U_ens, n_jobs=n_jobs, pool=pool)
+
+        target_accept = 0.50 if method == "mala" else 0.65
+        step_sizes = np.full(n_chains, float(step_size), dtype=float)
+        prop_stds = np.full(n_chains, float(proposal_std), dtype=float)
+        win_accs = np.zeros(n_chains, dtype=float)
+        win_counts = np.zeros(n_chains, dtype=int)
+        window_size = min(50, burn_in // 2) if burn_in >= 10 else 10
+
+        total_steps = burn_in + num_steps * thinning
+        all_samples = np.empty((n_chains, num_steps, dim), dtype=float)
+        all_y = np.empty((n_chains, num_steps), dtype=float)
+        prod_accepts = 0.0
+        prod_steps = num_steps * thinning
+        n_de_steps = 0
+
+        for step in range(total_steps):
+            is_warmup = step < burn_in
+            do_de = float(rng.uniform(0.0, 1.0)) < de_jump_prob
+
+            if do_de:
+                U_ens, y_ens, acc_rate = self._de_mc_step(
+                    U_ens, y_ens, beta=1.0, rng=rng, n_jobs=n_jobs, pool=pool
+                )
+                n_de_steps += 1
+                if not is_warmup:
+                    prod_accepts += acc_rate * n_chains
+            else:
+                seeds = rng.integers(0, 2**31 - 1, size=n_chains).tolist()
+                acc_vec = np.zeros(n_chains, dtype=float)
+                if pool is not None and n_chains > 1:
+                    n_procs = resolve_pool_size(pool, n_jobs)
+                    n_chunks = min(n_chains, max(1, int(n_procs)))
+                    is_init = getattr(pool, "_basis_initialized", False)
+                    p_arg = None if is_init else self.prior
+                    l_arg = None if is_init else self.log_likelihood
+                    b_arg, a_arg = (
+                        (None, None)
+                        if isinstance(pool, MPICommPool)
+                        else (snap_arg, alpha_arg)
+                    )
+                    if isinstance(pool, MPICommPool):
+                        if is_flow:
+                            pool.bcast_state(surrogate_snapshot=snap_arg)
+                        else:
+                            pool.bcast_state(
+                                basis=self.surrogate.basis,
+                                alpha=self.surrogate.alpha,
+                            )
+                    specs = [
+                        (
+                            c,
+                            1,
+                            0,
+                            1,
+                            U_ens[c],
+                            method,
+                            float(prop_stds[c]),
+                            hmc_steps,
+                            float(step_sizes[c]),
+                            mass_diag,
+                            False,
+                            seeds[c],
+                            float(y_ens[c]),
+                            1.0,
+                        )
+                        for c in range(n_chains)
+                    ]
+                    chunk_bounds = np.array_split(np.arange(n_chains), n_chunks)
+                    chunk_args = [
+                        (p_arg, b_arg, a_arg, l_arg, [specs[i] for i in cb])
+                        for cb in chunk_bounds
+                    ]
+                    chunk_results = pool_map(
+                        pool, _mcmc_adaptation_chunk_worker, chunk_args
+                    )
+                    worker_results = [it for sub in chunk_results for it in sub]
+                    for c, (s_c, y_c, r_c) in enumerate(worker_results):
+                        U_ens[c] = s_c[-1]
+                        y_ens[c] = y_c[-1]
+                        acc_vec[c] = float(r_c)
+                else:
+                    for c in range(n_chains):
+                        s_c, y_c, r_c = _mcmc_chain_worker(
+                            (
+                                self.prior,
+                                snap_arg,
+                                alpha_arg,
+                                self.log_likelihood,
+                                c,
+                                1,
+                                0,
+                                1,
+                                U_ens[c],
+                                method,
+                                float(prop_stds[c]),
+                                hmc_steps,
+                                float(step_sizes[c]),
+                                mass_diag,
+                                False,
+                                seeds[c],
+                                float(y_ens[c]),
+                                1.0,
+                            )
+                        )
+                        U_ens[c] = s_c[-1]
+                        y_ens[c] = y_c[-1]
+                        acc_vec[c] = float(r_c)
+
+                if is_warmup and tune and method != "imh":
+                    win_accs += acc_vec
+                    win_counts += 1
+                    for c in range(n_chains):
+                        if win_counts[c] >= window_size:
+                            w_acc = win_accs[c] / win_counts[c]
+                            adj = float(np.clip(math.exp(w_acc - target_accept), 0.5, 2.0))
+                            if method in ("hmc", "neutra_hmc", "hybrid_flow"):
+                                step_sizes[c] = float(np.clip(step_sizes[c] * adj, 1e-5, 0.5))
+                            elif method == "mala":
+                                prop_stds[c] = float(np.clip(prop_stds[c] * adj, 1e-5, 0.5))
+                            win_accs[c] = 0.0
+                            win_counts[c] = 0
+                if not is_warmup:
+                    prod_accepts += float(np.sum(acc_vec))
+
+            if not is_warmup:
+                p_step = step - burn_in
+                if p_step % thinning == 0:
+                    idx_out = p_step // thinning
+                    all_samples[:, idx_out, :] = U_ens
+                    all_y[:, idx_out] = y_ens
+
+        mean_rate = (
+            prod_accepts / float(n_chains * prod_steps) if prod_steps > 0 else 1.0
+        )
+        self._logger.info(
+            "Production ensemble DE-MC completed (%d/%d DE-MC steps). Mean acceptance: %.4f",
+            n_de_steps,
+            total_steps,
+            mean_rate,
+        )
+        return all_samples, all_y, mean_rate
+
     def map_u_to_theta(self, u):
         """
         Map uniform coordinates u in [0, 1]^N to real/prior space theta.
@@ -2081,6 +2381,7 @@ class Sampler:
         return_chains=False,
         seed=None,
         pool=None,
+        de_jump_prob=0.0,
     ):
         """
         Run a production MCMC phase using the frozen, fully adapted surrogate.
@@ -2160,109 +2461,169 @@ class Sampler:
         # Generate independent reproducible seeds for each chain
         seeds = rng.integers(0, 2**31 - 1, size=n_chains).tolist()
 
-        # Prepare arguments for MCMC workers
-        snap_arg = self.surrogate.get_snapshot() if is_flow else self.surrogate.basis
-        alpha_arg = None if is_flow else self.surrogate.alpha
-        args_list = []
-        for c in range(n_chains):
-            args_list.append(
-                (
-                    self.prior,
-                    snap_arg,
-                    alpha_arg,
-                    self.log_likelihood,
-                    c,
-                    num_steps,
-                    burn_in,
-                    thinning,
-                    initial_states[c],
-                    method,
-                    proposal_std,
-                    hmc_steps,
-                    step_size,
-                    mass_diag,
-                    tune,
-                    seeds[c],
-                    None,
+        # Resolve optional production DE-MC probability (default 0.0 for backward compatibility)
+        if isinstance(de_jump_prob, str):
+            if de_jump_prob.strip().lower() != "auto":
+                raise ValueError(
+                    f"Invalid de_jump_prob '{de_jump_prob}'. Use 'auto' or a float in [0.0, 1.0]."
                 )
+            mm_info = self.assess_multimodality()
+            self.last_multimodality_info = mm_info
+            eff_de_prob = float(mm_info["recommended_de_prob"])
+            self._logger.info(
+                "Auto multimodality check: n_modes=%d, k_eff=%.2f, barrier=%.2f, score=%.3f -> de_jump_prob=%.3f",
+                mm_info["n_modes"],
+                mm_info["k_eff"],
+                mm_info["barrier_depth"],
+                mm_info["score"],
+                eff_de_prob,
             )
+        else:
+            eff_de_prob = float(de_jump_prob)
+            if not (0.0 <= eff_de_prob <= 1.0):
+                raise ValueError("de_jump_prob must be 'auto' or in [0.0, 1.0].")
+            self.last_multimodality_info = None
 
-        chains_results = []
-        want_pool = n_chains > 1 and (pool is not None or n_jobs > 1)
-        did_pool = False
-
-        if want_pool:
-            prod_pool_ctx = (
-                nullcontext(pool) if pool is not None else self.parallel_pool(n_jobs)
+        if eff_de_prob > 0.0 and n_chains < 3:
+            self._logger.warning(
+                "Production DE-MC requires n_chains >= 3 (got %d); disabling DE-MC.",
+                n_chains,
             )
-            try:
-                with prod_pool_ctx as active_pool:
-                    if active_pool is not None:
-                        if isinstance(active_pool, MPICommPool):
-                            if is_flow:
-                                active_pool.bcast_state(surrogate_snapshot=snap_arg)
-                            else:
-                                active_pool.bcast_state(
-                                    basis=self.surrogate.basis,
-                                    alpha=self.surrogate.alpha,
-                                )
-                            pool_args = [
-                                (None, None, None, None, *a[4:]) for a in args_list
-                            ]
-                            chains_results = pool_map(
-                                active_pool, _mcmc_chain_worker, pool_args
-                            )
-                        else:
-                            if getattr(active_pool, "_basis_initialized", False):
-                                pool_args = [
-                                    (None, a[1], a[2], None, *a[4:]) for a in args_list
-                                ]
-                            else:
-                                pool_args = args_list
-                            if hasattr(active_pool, "imap_unordered"):
-                                indexed = dict(
-                                    active_pool.imap_unordered(
-                                        _indexed_mcmc_chain_worker,
-                                        pool_args,
-                                        chunksize=1,
+            eff_de_prob = 0.0
+        self.last_prod_de_jump_prob = eff_de_prob
+
+        if eff_de_prob > 0.0:
+            want_pool_de = pool is not None or n_jobs > 1
+            de_pool_ctx = (
+                nullcontext(pool)
+                if pool is not None
+                else (self.parallel_pool(n_jobs) if want_pool_de else nullcontext(None))
+            )
+            with de_pool_ctx as active_de_pool:
+                all_samples, all_y, mean_rate = self._run_production_ensemble_demc(
+                    initial_states=initial_states,
+                    method=method,
+                    proposal_std=proposal_std,
+                    hmc_steps=hmc_steps,
+                    step_size=step_size,
+                    mass_diag=mass_diag,
+                    num_steps=num_steps,
+                    burn_in=burn_in,
+                    thinning=thinning,
+                    tune=tune,
+                    de_jump_prob=eff_de_prob,
+                    n_jobs=n_jobs,
+                    rng=rng,
+                    pool=active_de_pool,
+                )
+            rates = [mean_rate]
+            chains_results = None
+        else:
+            # Prepare arguments for independent MCMC workers
+            snap_arg = (
+                self.surrogate.get_snapshot() if is_flow else self.surrogate.basis
+            )
+            alpha_arg = None if is_flow else self.surrogate.alpha
+            args_list = []
+            for c in range(n_chains):
+                args_list.append(
+                    (
+                        self.prior,
+                        snap_arg,
+                        alpha_arg,
+                        self.log_likelihood,
+                        c,
+                        num_steps,
+                        burn_in,
+                        thinning,
+                        initial_states[c],
+                        method,
+                        proposal_std,
+                        hmc_steps,
+                        step_size,
+                        mass_diag,
+                        tune,
+                        seeds[c],
+                        None,
+                    )
+                )
+
+            chains_results = []
+            want_pool = n_chains > 1 and (pool is not None or n_jobs > 1)
+            did_pool = False
+
+            if want_pool:
+                prod_pool_ctx = (
+                    nullcontext(pool) if pool is not None else self.parallel_pool(n_jobs)
+                )
+                try:
+                    with prod_pool_ctx as active_pool:
+                        if active_pool is not None:
+                            if isinstance(active_pool, MPICommPool):
+                                if is_flow:
+                                    active_pool.bcast_state(surrogate_snapshot=snap_arg)
+                                else:
+                                    active_pool.bcast_state(
+                                        basis=self.surrogate.basis,
+                                        alpha=self.surrogate.alpha,
                                     )
-                                )
-                                chains_results = [indexed[c] for c in range(n_chains)]
-                            else:
+                                pool_args = [
+                                    (None, None, None, None, *a[4:]) for a in args_list
+                                ]
                                 chains_results = pool_map(
                                     active_pool, _mcmc_chain_worker, pool_args
                                 )
-                        did_pool = True
-            except Exception as e:
-                import sys
+                            else:
+                                if getattr(active_pool, "_basis_initialized", False):
+                                    pool_args = [
+                                        (None, a[1], a[2], None, *a[4:]) for a in args_list
+                                    ]
+                                else:
+                                    pool_args = args_list
+                                if hasattr(active_pool, "imap_unordered"):
+                                    indexed = dict(
+                                        active_pool.imap_unordered(
+                                            _indexed_mcmc_chain_worker,
+                                            pool_args,
+                                            chunksize=1,
+                                        )
+                                    )
+                                    chains_results = [indexed[c] for c in range(n_chains)]
+                                else:
+                                    chains_results = pool_map(
+                                        active_pool, _mcmc_chain_worker, pool_args
+                                    )
+                            did_pool = True
+                except Exception as e:
+                    import sys
 
-                print(
-                    f"Warning: Multiprocessing failed with error: {e}. "
-                    f"Falling back to serial evaluation.",
-                    file=sys.stderr,
-                )
-                self._logger.warning(
-                    "Multiprocessing failed during production sampling (%s). Falling back to serial evaluation.",
-                    e,
-                )
+                    print(
+                        f"Warning: Multiprocessing failed with error: {e}. "
+                        f"Falling back to serial evaluation.",
+                        file=sys.stderr,
+                    )
+                    self._logger.warning(
+                        "Multiprocessing failed during production sampling (%s). Falling back to serial evaluation.",
+                        e,
+                    )
 
-        if not did_pool:
-            # Serial execution
-            chains_results = []
-            for args in args_list:
-                chains_results.append(_mcmc_chain_worker(args))
+            if not did_pool:
+                # Serial execution
+                chains_results = []
+                for args in args_list:
+                    chains_results.append(_mcmc_chain_worker(args))
 
-        # Unpack results
-        all_samples = []
-        all_y = []
-        rates = []
-        for samples, y_vals, rate in chains_results:
-            all_samples.append(samples)
-            all_y.append(y_vals)
-            rates.append(rate)
+            # Unpack results
+            all_samples = []
+            all_y = []
+            rates = []
+            for samples, y_vals, rate in chains_results:
+                all_samples.append(samples)
+                all_y.append(y_vals)
+                rates.append(rate)
 
-        all_samples = np.array(all_samples)  # Shape (n_chains, num_steps, dim)
-        all_y = np.array(all_y)  # Shape (n_chains, num_steps)
+            all_samples = np.array(all_samples)  # Shape (n_chains, num_steps, dim)
+            all_y = np.array(all_y)  # Shape (n_chains, num_steps)
 
         # Print diagnostics and stats
         from .utils import mcmc_diagnostics
@@ -3056,6 +3417,7 @@ class Sampler:
         initial_beta=1.0,
         tempering_iters=0,
         de_jump_prob=0.0,
+        prod_de_jump_prob=0.0,
         pool=None,
     ):
         """
@@ -3186,4 +3548,5 @@ class Sampler:
                 return_chains=return_chains,
                 seed=prod_seed,
                 pool=shared_pool,
+                de_jump_prob=prod_de_jump_prob,
             )

@@ -89,8 +89,8 @@ flowchart TD
 
     subgraph PHASE3["Phase 3: Production Sampling in Sampler.sample_production"]
         P3_INIT["Init n_chains states:\ninitial_state | warm-start from history[-1] | uniform"]
-        P3_SNAP["Freeze surrogate snapshot:\n(basis, alpha) or FlowSurrogate.get_snapshot()"]
-        P3_WORK["Run independent chains (_mcmc_chain_worker / _indexed_mcmc_chain_worker)\nvia MPICommPool or Pool.imap_unordered or serial\n- burn_in + optional windowed tuning (tune=True)\n- thinning"]
+        P3_SNAP["Freeze surrogate snapshot:\n(basis, alpha) or FlowSurrogate.get_snapshot()\noptional assess_multimodality() -> prod p_DE in [0.10, 0.35]"]
+        P3_WORK["Run chains (independent or lock-step DE-MC if de_jump_prob > 0/'auto')\nvia MPICommPool or Pool.imap_unordered or serial\n- burn_in + optional windowed tuning (tune=True)\n- thinning"]
         P3_DIAG["utils.mcmc_diagnostics (gelman_rubin R-hat, ESS, IACT)\n_maybe_save_production_artifacts (postprocessing / plots)"]
         P3_OUT["Return (samples, target_values)"]
 

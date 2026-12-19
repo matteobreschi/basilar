@@ -202,8 +202,9 @@ The end-to-end sampler workflow proceeds in two phases:
        - `"degree"`: calls `surrogate.expand_basis()` (`max_degree += 1`, capped by `max_basis_degree`).
        - `"adaptive"`: calls `surrogate.expand_basis_adaptive` on the reduced margin using combined-pool residuals (`expansion_max_add`, `expansion_max_interaction`, `max_basis_degree`).
        - `"anisotropic_hc"`: recomputes `estimate_anisotropy_weights` from current Sobol energies and rebuilds a hyperbolic-cross basis at `min(max_degree + 1, max_basis_degree)`.
-3. **Production Phase (`sample_production`)**:
+3. **Production Phase (`sample_production` & `assess_multimodality`)**:
    - Freeze $\alpha$ and the tuned step size, warm-start `n_chains` independent chains (sampled from `history[-1]["samples"]` if `initial_state=None`), optionally run per-chain windowed warmup tuning (`burn_in`, `tune=True`, adjusting every `min(50, burn_in // 2)` steps when `burn_in >= 10` with factor clipped to `[0.5, 2.0]`), and collect thinned exact posterior samples.
+   - Optionally enable **production-phase DE-MC** via `de_jump_prob="auto"` or a float in `(0, 1]` (default `0.0` for backward compatibility; requires `n_chains >= 3`). In `"auto"` mode, `Sampler.assess_multimodality()` probes the **frozen** surrogate once before step 0 (**zero extra target evaluations**) to compute effective mode count $K_{\mathrm{eff}} = \exp(-\sum_k w_k \log w_k)$, inter-mode separation $s_{\mathrm{sep}}$, and surrogate barrier depth $\Delta L_{\mathrm{barrier}}$, calibrating $p_{\mathrm{DE}} = 0$ if unimodal / $\Delta L_{\mathrm{barrier}} < 1.5$ else $\operatorname{clip}(0.10 + 0.30\,f_K\,f_B,\,0.10,\,0.35)$ with $f_K = 1 - 1/K_{\mathrm{eff}}$ and $f_B = \Delta L_{\mathrm{barrier}}/(\Delta L_{\mathrm{barrier}} + 6)$. When active, the lock-step ensemble executes the time-homogeneous exact mixture kernel $P = (1 - p_{\mathrm{DE}})\,P_{\mathrm{local}} + p_{\mathrm{DE}}\,P_{\mathrm{DE\text{-}MC}}$ at $\beta = 1$.
 
 ---
 
@@ -503,7 +504,8 @@ The source package resides in `basilar/` and is organized into twelve modules:
 | `subspace_update_interval` | `5` | Adaptation iteration interval between `W1` updates when `adapt_subspace=True`. |
 | `initial_beta` | `1.0` | Starting inverse temperature $\beta_0 \in (0, 1]$ for optional geometric annealing in `fit_surrogate` (`beta_k = initial_beta ** (1 - (k-1)/tempering_iters)`). |
 | `tempering_iters` | `0` | Number of initial tempered adaptation iterations (convergence stopping is gated until $k > \text{tempering\_iters}$). |
-| `de_jump_prob` | `0.0` | Per-iteration probability in $[0, 1]$ of running a Differential-Evolution (DE-MC) global mode-jumping step (requires $N \ge 3$; skips HMC/MALA step-size tuning on jump iterations). |
+| `de_jump_prob` | `0.0` | (`fit_surrogate`/`sample`) Per-iteration probability in $[0, 1]$ of running a DE-MC global mode-jumping step during adaptation (requires $N \ge 3$; skips HMC/MALA step-size tuning on jump iterations). |
+| `de_jump_prob` (prod) / `prod_de_jump_prob` (`sample`) | `0.0` | (`sample_production` / `sample`) Production-phase DE-MC probability: `0.0` (default, independent chains), float in `(0, 1]`, or `"auto"` (calibrates $p_{\mathrm{DE}} \in [0.10, 0.35]$ via zero-eval `assess_multimodality()`, else `0.0` for unimodal targets). Requires `n_chains >= 3`. |
 | `seed` | `None` | Per-call RNG seed override for reproducible adaptation and production runs. |
 | `num_steps` | `None` | (`sample` / `sample_production`) Production steps per chain (`None` in `sample` skips production and returns `history`). |
 | `initial_state`, `n_chains`, `burn_in`, `thinning`, `tune`, `return_chains` | `None`, `None`, `0`, `1`, `False`/`True`, `False` | Production chain initialization, count (defaults to `max(1, n_jobs)`), warmup, thinning, per-chain warmup tuning (`tune=True` default in `sample`, `False` in `sample_production`), and chain shape `(n_chains, num_steps, N)` vs flattened. |

@@ -113,7 +113,7 @@ def assign_modes(samples):
     return np.argmin(dists, axis=1)
 
 
-def run_config(label, initial_beta, tempering_iters, de_jump_prob, log_like, log_z_true, true_weights, ref_samples):
+def run_config(label, initial_beta, tempering_iters, de_jump_prob, prod_de_jump_prob, log_like, log_z_true, true_weights, ref_samples):
     counter = CountingTarget(log_like)
     basis = LegendreBasis(dimension=DIM, max_degree=4, index_type="hyperbolic_cross")
     sampler = Sampler(counter, basis, lmbda=1e-2, seed=SEED)
@@ -146,6 +146,7 @@ def run_config(label, initial_beta, tempering_iters, de_jump_prob, log_like, log
         burn_in=150,
         tune=True,
         return_chains=True,
+        de_jump_prob=prod_de_jump_prob,
     )
     n_evals_prod = counter.count - n_evals_fit
     t_prod = time.perf_counter() - t1
@@ -178,7 +179,10 @@ def run_config(label, initial_beta, tempering_iters, de_jump_prob, log_like, log
             "initial_beta": float(initial_beta),
             "tempering_iters": int(tempering_iters),
             "de_jump_prob": float(de_jump_prob),
+            "prod_de_jump_prob": prod_de_jump_prob,
+            "effective_prod_de_jump_prob": float(getattr(sampler, "last_prod_de_jump_prob", 0.0)),
         },
+        "multimodality_info": getattr(sampler, "last_multimodality_info", None),
         "n_iters": int(len(hist) - 1),
         "n_de_jumps": int(sum(1 for h in hist[1:] if h.get("de_jump", False))),
         "n_evals_fit": int(n_evals_fit),
@@ -296,14 +300,14 @@ def main():
     print(f"Multimodal 4D 3-mode target: log Z_true = {log_z_true:.5f}, true_weights = {np.round(true_weights, 4)}, min_sep = {min_sep:.1f} sigma")
 
     configs = [
-        ("Baseline", 1.0, 0, 0.0),
-        ("Tempering", 0.05, 6, 0.0),
-        ("Tempering + DE-MC", 0.05, 6, 0.35),
+        ("Baseline", 1.0, 0, 0.0, 0.0),
+        ("Tempering", 0.05, 6, 0.0, 0.0),
+        ("Tempering + DE-MC", 0.05, 6, 0.35, "auto"),
     ]
     results = {}
     samples_map = {}
-    for lbl, b0, t_it, p_de in configs:
-        res, flat = run_config(lbl, b0, t_it, p_de, log_like, log_z_true, true_weights, ref_samples)
+    for lbl, b0, t_it, p_de, prod_de in configs:
+        res, flat = run_config(lbl, b0, t_it, p_de, prod_de, log_like, log_z_true, true_weights, ref_samples)
         results[lbl] = res
         samples_map[lbl] = flat
 

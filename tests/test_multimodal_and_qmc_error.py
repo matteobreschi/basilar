@@ -208,3 +208,68 @@ def test_vectorized_batch_target_parity():
     s_bad = Sampler(lambda th: np.zeros(len(th) + 1), b_v, vectorized=True)
     with pytest.raises(ValueError):
         s_bad._evaluate_target_batch(U[:10], n_jobs=1)
+
+
+def test_assess_multimodality_and_production_auto_demc():
+    """Verify zero-eval multimodality detection and production `de_jump_prob='auto'`."""
+    dim = 4
+    # 1. Unimodal 4D Gaussian -> is_multimodal=False, recommended_de_prob=0.0
+    def ll_uni(u):
+        u = np.asarray(u, dtype=float)
+        return float(-0.5 * np.sum(((u - 0.5) / 0.12) ** 2))
+
+    b_uni = LegendreBasis(dimension=dim, max_degree=3, index_type="hyperbolic_cross")
+    s_uni = Sampler(ll_uni, b_uni, lmbda=1e-3, seed=42)
+    s_uni.fit_surrogate(num_samples=120, max_iters=5, method="hmc", hmc_steps=4, step_size=0.04)
+    mm_uni = s_uni.assess_multimodality()
+    assert mm_uni["is_multimodal"] is False
+    assert mm_uni["recommended_de_prob"] == 0.0
+
+    # 2. Separated 4D 3-mode Gaussian mixture -> detects multimodality & calibrates p_DE
+    centers = np.array([
+        [0.22, 0.22, 0.22, 0.22],
+        [0.78, 0.78, 0.24, 0.76],
+        [0.24, 0.76, 0.78, 0.78],
+    ])
+    raw_w = np.array([0.50, 0.30, 0.20])
+    inv_2s2 = 0.5 / (0.085 ** 2)
+
+    def ll_tri(u):
+        u = np.asarray(u, dtype=float)
+        diff = centers - u[np.newaxis, :]
+        return float(logsumexp(np.log(raw_w) - inv_2s2 * np.sum(diff * diff, axis=1)))
+
+    b_tri = LegendreBasis(dimension=dim, max_degree=4, index_type="hyperbolic_cross")
+    s_tri = Sampler(ll_tri, b_tri, lmbda=1e-2, seed=42)
+    s_tri.fit_surrogate(
+        num_samples=200, max_iters=8, method="hmc", hmc_steps=5, step_size=0.03,
+        initial_beta=0.05, tempering_iters=4, de_jump_prob=0.30,
+    )
+    mm_tri = s_tri.assess_multimodality()
+    assert mm_tri["is_multimodal"] is True
+    assert mm_tri["n_modes"] >= 2
+    assert mm_tri["barrier_depth"] >= 1.5
+    assert 0.10 <= mm_tri["recommended_de_prob"] <= 0.35
+
+    # Default de_jump_prob=0.0 preserves independent-chain path
+    ch0, y0 = s_tri.sample_production(
+        num_steps=20, n_chains=6, burn_in=10, return_chains=True, seed=1
+    )
+    assert ch0.shape == (6, 20, dim)
+    assert y0.shape == (6, 20)
+    assert s_tri.last_prod_de_jump_prob == 0.0
+
+    # Auto mode activates calibrated ensemble DE-MC in production
+    ch1, y1 = s_tri.sample_production(
+        num_steps=25, n_chains=12, burn_in=15, return_chains=True,
+        seed=2, de_jump_prob="auto",
+    )
+    assert ch1.shape == (12, 25, dim)
+    assert y1.shape == (12, 25)
+    assert 0.10 <= s_tri.last_prod_de_jump_prob <= 0.35
+    assert s_tri.last_multimodality_info is not None
+
+    with pytest.raises(ValueError):
+        s_tri.sample_production(num_steps=5, n_chains=4, de_jump_prob="invalid")
+    with pytest.raises(ValueError):
+        s_tri.sample_production(num_steps=5, n_chains=4, de_jump_prob=1.5)
