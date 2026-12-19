@@ -408,7 +408,7 @@ def _plot_scaling_benchmark(records, exponents_by_dist, stage_exponents):
 
     ax1.set_xticks(DIMS)
     ax1.get_xaxis().set_major_formatter(plt.ScalarFormatter())
-    ax1.set_ylim(0.5, 12.0)
+    ax1.set_ylim(0.2, 12.0)
     ax1.set_xlabel(r"Dimension $N$")
     ax1.set_ylabel(r"Normalized Runtime $t(N) / t(2)$")
     ax1.legend(loc="upper left", frameon=True, framealpha=0.9)
