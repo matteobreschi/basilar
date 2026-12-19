@@ -110,8 +110,8 @@ class BaseSurrogate(ABC):
         """Update the surrogate during adaptation iteration k >= 1."""
 
     @abstractmethod
-    def compute_log_evidence(self, method="auto", **kwargs):
-        """Estimate surrogate log-evidence log(Z_tilde)."""
+    def compute_log_evidence(self, method="auto", return_err=False, **kwargs):
+        """Estimate surrogate log-evidence log(Z_tilde) (optionally with SE)."""
 
     @abstractmethod
     def get_snapshot(self):
@@ -974,78 +974,120 @@ class Surrogate(BaseSurrogate):
 
         return comps, dyn_range
 
-    def _compute_log_evidence_laplace_mc(self, n_mc=8192, defensive_weight=0.15):
+    def _compute_log_evidence_laplace_mc(
+        self,
+        n_mc=8192,
+        defensive_weight=0.15,
+        return_err=False,
+        n_qmc_replicates=8,
+        qmc_seed=42,
+    ):
         """
         Mode-aware Laplace-preconditioned Quasi-Monte Carlo integration on [0, 1]^d.
 
         Rewrites Z_tilde = int_{R^d} 1_{[0,1]^d}(u) exp(L_tilde(u)) du and draws
-        deterministic Sobol QMC samples from a normalized defensive mixture q(u)
-        combining multi-start Laplace Gaussian approximations at surrogate modes
-        with a Uniform([0, 1]^d) component of weight `defensive_weight`.
+        Sobol QMC samples from a normalized defensive mixture q(u) combining
+        multi-start Laplace Gaussian approximations at surrogate modes with a
+        Uniform([0, 1]^d) component of weight `defensive_weight`.
 
-        Because q(u) is normalized on R^d and q(u) >= defensive_weight > 0 on [0, 1]^d,
-        no truncated-Gaussian normalizing constants are needed and importance weights
-        are strictly bounded above while concentrating nodes directly in narrow modes.
+        When `return_err=True`, evaluates `n_qmc_replicates` independent
+        Owen-scrambled Sobol replicates (same total budget ~`n_mc`) and returns
+        `(log_z, log_z_err)` where `log_z_err = std(rep_logz, ddof=1) / sqrt(R)`.
         """
         from scipy.stats import norm, qmc
 
         d = self.dimension
         comps, _ = self._build_laplace_mixture(n_probe=min(1024, max(256, n_mc // 2)))
         if not comps:
-            return self._compute_log_evidence_mc(n_mc=n_mc)
-
-        m_qmc = max(8, int(np.ceil(np.log2(max(256, n_mc)))))
-        u_sobol = qmc.Sobol(d=d, scramble=False).random_base2(m=m_qmc)
-        n_tot = len(u_sobol)
-
-        beta_unif = float(np.clip(defensive_weight, 0.02, 0.95))
-        n_unif = max(16, int(round(beta_unif * n_tot)))
-        rem = n_tot - n_unif
-        if rem <= 0:
-            return self._compute_log_evidence_mc(n_mc=n_mc)
+            return self._compute_log_evidence_mc(
+                n_mc=n_mc,
+                return_err=return_err,
+                n_qmc_replicates=n_qmc_replicates,
+                qmc_seed=qmc_seed,
+            )
 
         log_wz = np.array([c[4] for c in comps], dtype=float)
         rel_probs = np.exp(log_wz - logsumexp(log_wz))
-
-        pts_list = [u_sobol[:n_unif]]
-        comp_counts = []
-        cursor = 0
+        beta_unif = float(np.clip(defensive_weight, 0.02, 0.95))
         golden_shift = 0.6180339887498949
-        for idx_c, (um, l_chol, _, _, _) in enumerate(comps):
-            cnt = (
-                rem - cursor
-                if idx_c == len(comps) - 1
-                else int(round(rel_probs[idx_c] * rem))
+
+        def _eval_one_sobol(u_sobol):
+            n_tot = len(u_sobol)
+            n_unif = max(16, int(round(beta_unif * n_tot)))
+            rem = n_tot - n_unif
+            if rem <= 0:
+                y_u = self.evaluate(u_sobol)
+                return float(logsumexp(y_u) - np.log(n_tot))
+
+            pts_list = [u_sobol[:n_unif]]
+            comp_counts = []
+            cursor = 0
+            for idx_c, (um, l_chol, _, _, _) in enumerate(comps):
+                cnt = (
+                    rem - cursor
+                    if idx_c == len(comps) - 1
+                    else int(round(rel_probs[idx_c] * rem))
+                )
+                cnt = max(0, min(cnt, rem - cursor))
+                comp_counts.append(cnt)
+                cursor += cnt
+                if cnt > 0:
+                    u_shifted = (u_sobol[:cnt] + (idx_c + 1) * golden_shift) % 1.0
+                    z_norm = norm.ppf(np.clip(u_shifted, 1e-7, 1.0 - 1e-7))
+                    pts_list.append(um + z_norm @ l_chol.T)
+
+            pts_eval = np.vstack(pts_list)
+            n_eval = len(pts_eval)
+            in_domain = np.all((pts_eval >= 0.0) & (pts_eval <= 1.0), axis=1)
+            if not np.any(in_domain):
+                return float("-inf")
+
+            pts_in = pts_eval[in_domain]
+            w_unif = n_unif / float(n_eval)
+            log_q_terms = [np.full(len(pts_in), np.log(w_unif), dtype=float)]
+            for cnt, (um, _, inv_cov, logdet_cov, _) in zip(comp_counts, comps):
+                if cnt > 0:
+                    w_c = cnt / float(n_eval)
+                    diff = pts_in - um
+                    quad = np.einsum("...i,ij,...j->...", diff, inv_cov, diff)
+                    lp = np.log(w_c) - 0.5 * (
+                        d * np.log(2.0 * np.pi) + logdet_cov + quad
+                    )
+                    log_q_terms.append(lp)
+
+            log_q = logsumexp(np.stack(log_q_terms, axis=0), axis=0)
+            y_in = self.evaluate(pts_in)
+            return float(logsumexp(y_in - log_q) - np.log(n_eval))
+
+        if not return_err:
+            m_qmc = max(8, int(np.ceil(np.log2(max(256, n_mc)))))
+            u_sobol = qmc.Sobol(d=d, scramble=False).random_base2(m=m_qmc)
+            val = _eval_one_sobol(u_sobol)
+            if not np.isfinite(val):
+                return self._compute_log_evidence_mc(n_mc=n_mc)
+            return val
+
+        R = max(2, int(n_qmc_replicates))
+        m_rep = max(5, int(np.ceil(np.log2(max(32, n_mc // R)))))
+        rep_logz = []
+        for r in range(R):
+            u_rep = qmc.Sobol(
+                d=d, scramble=True, seed=int(qmc_seed) + r
+            ).random_base2(m=m_rep)
+            v_r = _eval_one_sobol(u_rep)
+            if np.isfinite(v_r):
+                rep_logz.append(v_r)
+        if len(rep_logz) < 2:
+            return self._compute_log_evidence_mc(
+                n_mc=n_mc,
+                return_err=True,
+                n_qmc_replicates=n_qmc_replicates,
+                qmc_seed=qmc_seed,
             )
-            cnt = max(0, min(cnt, rem - cursor))
-            comp_counts.append(cnt)
-            cursor += cnt
-            if cnt > 0:
-                u_shifted = (u_sobol[:cnt] + (idx_c + 1) * golden_shift) % 1.0
-                z_norm = norm.ppf(np.clip(u_shifted, 1e-7, 1.0 - 1e-7))
-                pts_list.append(um + z_norm @ l_chol.T)
-
-        pts_eval = np.vstack(pts_list)
-        n_eval = len(pts_eval)
-        in_domain = np.all((pts_eval >= 0.0) & (pts_eval <= 1.0), axis=1)
-        if not np.any(in_domain):
-            return self._compute_log_evidence_mc(n_mc=n_mc)
-
-        pts_in = pts_eval[in_domain]
-        w_unif = n_unif / float(n_eval)
-        log_q_terms = [np.full(len(pts_in), np.log(w_unif), dtype=float)]
-
-        for cnt, (um, _, inv_cov, logdet_cov, _) in zip(comp_counts, comps):
-            if cnt > 0:
-                w_c = cnt / float(n_eval)
-                diff = pts_in - um
-                quad = np.einsum("...i,ij,...j->...", diff, inv_cov, diff)
-                lp = np.log(w_c) - 0.5 * (d * np.log(2.0 * np.pi) + logdet_cov + quad)
-                log_q_terms.append(lp)
-
-        log_q = logsumexp(np.stack(log_q_terms, axis=0), axis=0)
-        y_in = self.evaluate(pts_in)
-        return float(logsumexp(y_in - log_q) - np.log(n_eval))
+        rep_arr = np.asarray(rep_logz, dtype=float)
+        log_z = float(logsumexp(rep_arr) - np.log(len(rep_arr)))
+        log_z_err = float(np.std(rep_arr, ddof=1) / np.sqrt(len(rep_arr)))
+        return log_z, log_z_err
 
     def _compute_log_evidence_additive(self, n_quad_1d=32):
         """
@@ -1087,7 +1129,14 @@ class Surrogate(BaseSurrogate):
         log_int_1d = logsumexp(f_vals + log_weights[np.newaxis, :], axis=1)
         return float(alpha_0 + np.sum(log_int_1d))
 
-    def _compute_log_evidence_factored(self, n_quad_1d=32, n_mc=8192):
+    def _compute_log_evidence_factored(
+        self,
+        n_quad_1d=32,
+        n_mc=8192,
+        return_err=False,
+        n_qmc_replicates=8,
+        qmc_seed=42,
+    ):
         """
         Exact Fubini connected-component factorization for sparse, hyperbolic-cross,
         pruned, or additive orthonormal surrogates on [0, 1]^D.
@@ -1097,24 +1146,28 @@ class Surrogate(BaseSurrogate):
           - Singleton components (|C_k| == 1) use batched exact 1D quadrature.
           - Coupled components of size 2..3 use exact 2D/3D tensor quadrature.
           - Larger coupled components (|C_k| >= 4) use Laplace-QMC / Sobol-QMC
-            strictly inside their reduced subspace C_k.
+            strictly inside their reduced subspace C_k (propagating Owen-scrambled
+            replicate SEs in quadrature when `return_err=True`).
         """
         from collections import deque
         from scipy.optimize import minimize
         from scipy.stats import qmc
         from .basis import HaarBasis, WalshBasis
 
+        def _wrap(val, err=0.0):
+            return (float(val), float(err)) if return_err else float(val)
+
         indices = np.asarray(self.basis.multi_indices, dtype=int)
         alpha = np.asarray(self.alpha, dtype=float)
         if len(indices) == 0:
-            return 0.0
+            return _wrap(0.0, 0.0)
 
         zero_mask = np.all(indices == 0, axis=1)
         alpha_0 = float(np.sum(alpha[zero_mask]))
 
         active_rows = np.flatnonzero((~zero_mask) & (np.abs(alpha) > 0.0))
         if len(active_rows) == 0:
-            return alpha_0
+            return _wrap(alpha_0, 0.0)
 
         adj = {}
         dim_to_rows = {}
@@ -1195,7 +1248,8 @@ class Surrogate(BaseSurrogate):
                 total_log_int += float(np.sum(log_int_1d))
 
         # Restricted sub-surrogate integration for coupled components
-        for comp_dims, comp_rows in coupled_comps:
+        total_var_qmc = 0.0
+        for comp_idx, (comp_dims, comp_rows) in enumerate(coupled_comps):
             d_k = len(comp_dims)
             comp_rows_arr = np.asarray(sorted(set(comp_rows)), dtype=int)
             sub_idx = indices[comp_rows_arr][:, comp_dims]
@@ -1213,22 +1267,47 @@ class Surrogate(BaseSurrogate):
             if d_k <= 3:
                 total_log_int += sub_s._compute_log_evidence_quadrature()
             else:
+                comp_seed = int(qmc_seed) + 1000 * comp_idx
                 if not isinstance(self.basis, (HaarBasis, WalshBasis)):
                     from scipy.stats import qmc
 
                     pts_probe = qmc.Sobol(d=d_k, scramble=False).random_base2(m=8)
                     y_probe = sub_s.evaluate(pts_probe)
                     if float(np.max(y_probe) - np.percentile(y_probe, 10)) > 6.0:
-                        total_log_int += sub_s._compute_log_evidence_laplace_mc(
-                            n_mc=min(n_mc, 8192)
+                        res_k = sub_s._compute_log_evidence_laplace_mc(
+                            n_mc=min(n_mc, 8192),
+                            return_err=return_err,
+                            n_qmc_replicates=n_qmc_replicates,
+                            qmc_seed=comp_seed,
                         )
+                        if return_err:
+                            total_log_int += res_k[0]
+                            total_var_qmc += res_k[1] ** 2
+                        else:
+                            total_log_int += res_k
                         continue
-                total_log_int += sub_s._compute_log_evidence_mc(n_mc=n_mc)
+                res_k = sub_s._compute_log_evidence_mc(
+                    n_mc=n_mc,
+                    return_err=return_err,
+                    n_qmc_replicates=n_qmc_replicates,
+                    qmc_seed=comp_seed,
+                )
+                if return_err:
+                    total_log_int += res_k[0]
+                    total_var_qmc += res_k[1] ** 2
+                else:
+                    total_log_int += res_k
 
-        return float(alpha_0 + total_log_int)
+        return _wrap(alpha_0 + total_log_int, math.sqrt(total_var_qmc))
 
     def _compute_log_evidence_active_subspace(
-        self, n_mc=8192, n_quad_1d=32, defensive_weight=0.15
+        self,
+        n_mc=8192,
+        n_quad_1d=32,
+        defensive_weight=0.15,
+        return_err=False,
+        n_qmc_replicates=8,
+        qmc_seed=42,
     ):
         """
         High-dimensional log-evidence integration for ActiveSubspaceBasis on [0, 1]^D.
@@ -1237,6 +1316,8 @@ class Surrogate(BaseSurrogate):
         exact 1D-tilted + additive-canceling Sobol QMC importance sampling in >= 4D,
         keeping 100% of quadrature samples strictly inside [0, 1]^D.
         """
+        def _wrap(val, err=0.0):
+            return (float(val), float(err)) if return_err else float(val)
         W1 = self.basis.W1
         J_sub = self.basis.J_sub
         J_res = self.basis.J_res
@@ -1262,7 +1343,7 @@ class Surrogate(BaseSurrogate):
         active_dims = np.flatnonzero(active_w | active_res)
         d_act = len(active_dims)
         if d_act == 0:
-            return float(alpha_sub[0]) if J_sub > 0 else 0.0
+            return _wrap(float(alpha_sub[0]) if J_sub > 0 else 0.0, 0.0)
 
         # Exact low-D quadrature when active input coordinates <= 3
         if d_act <= 3:
@@ -1279,7 +1360,7 @@ class Surrogate(BaseSurrogate):
             pts_full = np.full((len(pts_act), self.dimension), 0.5, dtype=float)
             pts_full[:, active_dims] = pts_act
             y = self.evaluate(pts_full)
-            return float(logsumexp(y + np.log(wts)))
+            return _wrap(float(logsumexp(y + np.log(wts))), 0.0)
 
         # Locate mode of low-dimensional active-subspace component
         sub_surr = Surrogate(self.basis.sub_basis)
@@ -1370,65 +1451,101 @@ class Surrogate(BaseSurrogate):
 
         from scipy.stats import qmc
 
-        m_qmc = max(8, int(np.ceil(np.log2(max(256, n_mc)))))
-        u_sobol = qmc.Sobol(d=d_act, scramble=False).random_base2(m=m_qmc)
-        n_tot = len(u_sobol)
-
         beta_def = float(np.clip(defensive_weight, 0.02, 0.95))
-        n_def = max(16, int(round(beta_def * n_tot)))
-        n_tilt = n_tot - n_def
 
-        pts_act = np.empty((n_tot, d_act), dtype=float)
-        for idx_a in range(d_act):
-            if n_def > 0:
-                pts_act[:n_def, idx_a] = np.interp(
-                    u_sobol[:n_def, idx_a], cdfs_0[idx_a], cdf_x
+        def _eval_active_sobol(u_sobol):
+            n_tot = len(u_sobol)
+            n_def = max(16, int(round(beta_def * n_tot)))
+            n_tilt = n_tot - n_def
+
+            pts_act = np.empty((n_tot, d_act), dtype=float)
+            for idx_a in range(d_act):
+                if n_def > 0:
+                    pts_act[:n_def, idx_a] = np.interp(
+                        u_sobol[:n_def, idx_a], cdfs_0[idx_a], cdf_x
+                    )
+                if n_tilt > 0:
+                    pts_act[n_def:, idx_a] = np.interp(
+                        u_sobol[n_def:, idx_a], cdfs_eta[idx_a], cdf_x
+                    )
+
+            pts_full = np.full((n_tot, self.dimension), 0.5, dtype=float)
+            pts_full[:, active_dims] = pts_act
+
+            # Exact log q(u) evaluates the true normalized densities 1/Z * exp(g_d(u_d) + eta_d u_d)
+            if p_res > 0:
+                vals_pts, _ = self.basis.residual_basis.eval_1d_upto(pts_act, p_res)
+                g_pts = np.einsum("dk,kmd->md", coef_res[active_dims], vals_pts[1:])
+            else:
+                g_pts = np.zeros((n_tot, d_act), dtype=float)
+
+            log_q0 = np.sum(g_pts - logZ_0[np.newaxis, :], axis=1)
+            log_q_eta = np.sum(
+                g_pts + pts_act * eta_act[np.newaxis, :] - logZ_eta[np.newaxis, :],
+                axis=1,
+            )
+
+            if n_tilt == 0:
+                log_q = log_q0
+            elif n_def == 0:
+                log_q = log_q_eta
+            else:
+                w_def = n_def / float(n_tot)
+                w_tilt = n_tilt / float(n_tot)
+                log_q = np.logaddexp(
+                    math.log(w_def) + log_q0, math.log(w_tilt) + log_q_eta
                 )
-            if n_tilt > 0:
-                pts_act[n_def:, idx_a] = np.interp(
-                    u_sobol[n_def:, idx_a], cdfs_eta[idx_a], cdf_x
-                )
 
-        pts_full = np.full((n_tot, self.dimension), 0.5, dtype=float)
-        pts_full[:, active_dims] = pts_act
+            y_vals = self.evaluate(pts_full)
+            return float(logsumexp(y_vals - log_q) - math.log(n_tot))
 
-        # Exact log q(u) evaluates the true normalized densities 1/Z * exp(g_d(u_d) + eta_d u_d)
-        if p_res > 0:
-            # Vectorized evaluation of g_d(pts_act[:, i]) via 1D residual basis
-            vals_pts, _ = self.basis.residual_basis.eval_1d_upto(pts_act, p_res)
-            # vals_pts[1:] has shape (p_res, n_tot, d_act)
-            g_pts = np.einsum("dk,kmd->md", coef_res[active_dims], vals_pts[1:])
-        else:
-            g_pts = np.zeros((n_tot, d_act), dtype=float)
+        if not return_err:
+            m_qmc = max(8, int(np.ceil(np.log2(max(256, n_mc)))))
+            u_sobol = qmc.Sobol(d=d_act, scramble=False).random_base2(m=m_qmc)
+            return _eval_active_sobol(u_sobol)
 
-        log_q0 = np.sum(g_pts - logZ_0[np.newaxis, :], axis=1)
-        log_q_eta = np.sum(
-            g_pts + pts_act * eta_act[np.newaxis, :] - logZ_eta[np.newaxis, :],
-            axis=1,
-        )
+        R = max(2, int(n_qmc_replicates))
+        m_rep = max(5, int(np.ceil(np.log2(max(32, n_mc // R)))))
+        rep_logz = np.empty(R, dtype=float)
+        for r in range(R):
+            u_rep = qmc.Sobol(
+                d=d_act, scramble=True, seed=int(qmc_seed) + r
+            ).random_base2(m=m_rep)
+            rep_logz[r] = _eval_active_sobol(u_rep)
+        log_z = float(logsumexp(rep_logz) - math.log(R))
+        log_z_err = float(np.std(rep_logz, ddof=1) / math.sqrt(R))
+        return log_z, log_z_err
 
-        if n_tilt == 0:
-            log_q = log_q0
-        elif n_def == 0:
-            log_q = log_q_eta
-        else:
-            w_def = n_def / float(n_tot)
-            w_tilt = n_tilt / float(n_tot)
-            log_q = np.logaddexp(math.log(w_def) + log_q0, math.log(w_tilt) + log_q_eta)
-
-        y_vals = self.evaluate(pts_full)
-        return float(logsumexp(y_vals - log_q) - math.log(n_tot))
-
-    def _compute_log_evidence_mc(self, n_mc=16384):
+    def _compute_log_evidence_mc(
+        self, n_mc=16384, return_err=False, n_qmc_replicates=8, qmc_seed=42
+    ):
         """
-        Compute log-evidence on [0, 1]^d using deterministic Sobol QMC integration
-        in log-space. Deterministic sampling ensures stable convergence checks.
+        Compute log-evidence on [0, 1]^d using Sobol QMC integration in log-space.
+
+        When `return_err=False` (default), uses deterministic unscrambled Sobol
+        points so convergence checks remain jitter-free.
+        When `return_err=True`, runs `n_qmc_replicates` independent Owen-scrambled
+        Sobol replicates (same total budget ~`n_mc`) and returns `(log_z, log_z_err)`.
         """
-        m = max(1, int(np.ceil(np.log2(max(2, n_mc)))))
-        sampler = qmc.Sobol(d=self.dimension, scramble=False)
-        pts = sampler.random_base2(m=m)
-        y = self.evaluate(pts)
-        return float(logsumexp(y) - np.log(len(y)))
+        if not return_err:
+            m = max(1, int(np.ceil(np.log2(max(2, n_mc)))))
+            sampler = qmc.Sobol(d=self.dimension, scramble=False)
+            pts = sampler.random_base2(m=m)
+            y = self.evaluate(pts)
+            return float(logsumexp(y) - np.log(len(y)))
+
+        R = max(2, int(n_qmc_replicates))
+        m_rep = max(4, int(np.ceil(np.log2(max(16, n_mc // R)))))
+        rep_logz = np.empty(R, dtype=float)
+        for r in range(R):
+            pts = qmc.Sobol(
+                d=self.dimension, scramble=True, seed=int(qmc_seed) + r
+            ).random_base2(m=m_rep)
+            y = self.evaluate(pts)
+            rep_logz[r] = float(logsumexp(y) - np.log(len(y)))
+        log_z = float(logsumexp(rep_logz) - np.log(R))
+        log_z_err = float(np.std(rep_logz, ddof=1) / np.sqrt(R))
+        return log_z, log_z_err
 
     def _compute_log_evidence_geometric(self):
         """
@@ -1486,7 +1603,14 @@ class Surrogate(BaseSurrogate):
             return float(alpha_0 + log_cosh_r)
 
     def compute_log_evidence(
-        self, method="auto", n_quad=None, n_mc=16384, sparse_level=None
+        self,
+        method="auto",
+        n_quad=None,
+        n_mc=16384,
+        sparse_level=None,
+        return_err=False,
+        n_qmc_replicates=8,
+        qmc_seed=42,
     ):
         """
         Compute log-evidence log(Z) = log(int_{[0, 1]^N} exp(L_tilde(u)) du)
@@ -1510,29 +1634,49 @@ class Surrogate(BaseSurrogate):
             n_quad (int, optional): Number of 1D quadrature points per dimension.
             n_mc (int): Number of Sobol QMC points (rounded up to power of 2).
             sparse_level (int, optional): Accuracy level for 'sparse_grid'.
+            return_err (bool): If True, return `(log_z, log_z_err)` where `log_z_err`
+                is 0.0 for exact/deterministic quadrature paths and the standard error
+                across `n_qmc_replicates` Owen-scrambled Sobol replicates for QMC paths.
+            n_qmc_replicates (int): Number of Owen-scrambled Sobol replicates when `return_err=True`.
+            qmc_seed (int): Base RNG seed for Owen-scrambled Sobol replicates.
 
         Returns:
-            float: Estimated log-evidence log(Z).
+            float or tuple: `log(Z)` when `return_err=False`, else `(log(Z), log_z_err)`.
         """
         from .basis import BSplineLinearBasis, HaarBasis, SimplexLinearBasis, WalshBasis
         from .subspace import ActiveSubspaceBasis
 
+        def _wrap(val, err=0.0):
+            return (float(val), float(err)) if return_err else float(val)
+
         if self.alpha is None or len(self.alpha) == 0:
-            return 0.0
+            return _wrap(0.0, 0.0)
 
         method_lower = method.lower()
         if method_lower == "geometric":
-            return self._compute_log_evidence_geometric()
+            return _wrap(self._compute_log_evidence_geometric(), 0.0)
         if method_lower == "exact":
-            return self._compute_log_evidence_exact()
+            return _wrap(self._compute_log_evidence_exact(), 0.0)
         if method_lower == "quadrature":
-            return self._compute_log_evidence_quadrature(n_quad=n_quad)
+            return _wrap(self._compute_log_evidence_quadrature(n_quad=n_quad), 0.0)
         if method_lower == "sparse_grid":
-            return self._compute_log_evidence_sparse_grid(level=sparse_level)
+            return _wrap(
+                self._compute_log_evidence_sparse_grid(level=sparse_level), 0.0
+            )
         if method_lower == "laplace_mc":
-            return self._compute_log_evidence_laplace_mc(n_mc=n_mc)
+            return self._compute_log_evidence_laplace_mc(
+                n_mc=n_mc,
+                return_err=return_err,
+                n_qmc_replicates=n_qmc_replicates,
+                qmc_seed=qmc_seed,
+            )
         if method_lower == "mc":
-            return self._compute_log_evidence_mc(n_mc=n_mc)
+            return self._compute_log_evidence_mc(
+                n_mc=n_mc,
+                return_err=return_err,
+                n_qmc_replicates=n_qmc_replicates,
+                qmc_seed=qmc_seed,
+            )
         if method_lower != "auto":
             raise ValueError(
                 f"Unknown evidence method '{method}'. Choose from 'auto', 'exact', "
@@ -1541,21 +1685,28 @@ class Surrogate(BaseSurrogate):
 
         # Auto dispatch
         if isinstance(self.basis, SimplexLinearBasis):
-            return self._compute_log_evidence_exact_simplex()
+            return _wrap(self._compute_log_evidence_exact_simplex(), 0.0)
         if isinstance(self.basis, ActiveSubspaceBasis):
             return self._compute_log_evidence_active_subspace(
-                n_mc=n_mc, n_quad_1d=n_quad if n_quad is not None else 32
+                n_mc=n_mc,
+                n_quad_1d=n_quad if n_quad is not None else 32,
+                return_err=return_err,
+                n_qmc_replicates=n_qmc_replicates,
+                qmc_seed=qmc_seed,
             )
         if self.dimension == 1 and isinstance(
             self.basis, (BSplineLinearBasis, HaarBasis, WalshBasis)
         ):
-            return self._compute_log_evidence_exact_1d()
+            return _wrap(self._compute_log_evidence_exact_1d(), 0.0)
         if self.dimension <= 3:
-            return self._compute_log_evidence_quadrature(n_quad=n_quad)
+            return _wrap(self._compute_log_evidence_quadrature(n_quad=n_quad), 0.0)
         if getattr(self.basis, "_is_unit_constant_zero", False):
             return self._compute_log_evidence_factored(
                 n_quad_1d=n_quad if n_quad is not None else 32,
                 n_mc=n_mc,
+                return_err=return_err,
+                n_qmc_replicates=n_qmc_replicates,
+                qmc_seed=qmc_seed,
             )
 
         # High-dimensional auto dispatch (d >= 4):
@@ -1565,8 +1716,18 @@ class Surrogate(BaseSurrogate):
             pts_probe = qmc.Sobol(d=self.dimension, scramble=False).random_base2(m=8)
             y_probe = self.evaluate(pts_probe)
             if float(np.max(y_probe) - np.percentile(y_probe, 10)) > 6.0:
-                return self._compute_log_evidence_laplace_mc(n_mc=min(n_mc, 8192))
-        return self._compute_log_evidence_mc(n_mc=n_mc)
+                return self._compute_log_evidence_laplace_mc(
+                    n_mc=min(n_mc, 8192),
+                    return_err=return_err,
+                    n_qmc_replicates=n_qmc_replicates,
+                    qmc_seed=qmc_seed,
+                )
+        return self._compute_log_evidence_mc(
+            n_mc=n_mc,
+            return_err=return_err,
+            n_qmc_replicates=n_qmc_replicates,
+            qmc_seed=qmc_seed,
+        )
 
     def compute_evidence(
         self, method="auto", n_quad=None, n_mc=16384, sparse_level=None

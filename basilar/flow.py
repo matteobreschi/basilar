@@ -772,7 +772,7 @@ class FlowSurrogate(BaseSurrogate):
         out = self.residual_surrogate.evaluate(z_np)
         return float(out[0]) if single else out
 
-    def compute_log_evidence(self, method="auto", **kwargs):
+    def compute_log_evidence(self, method="auto", return_err=False, **kwargs):
         """
         Return the surrogate log-evidence:
           - If `residual_surrogate` is None: returns the learned scalar offset `c`
@@ -782,5 +782,8 @@ class FlowSurrogate(BaseSurrogate):
             via the z-space BasisSurrogate (exact / Fubini / 1D quadrature).
         """
         if self.residual_surrogate is not None:
-            return float(self.residual_surrogate.compute_log_evidence(method=method, **kwargs))
-        return float(self.c)
+            return self.residual_surrogate.compute_log_evidence(
+                method=method, return_err=return_err, **kwargs
+            )
+        val = float(self.c)
+        return (val, 0.0) if return_err else val

@@ -228,6 +228,8 @@ def run_config(dim, W_star, log_like, log_z_true, method_key, seed):
         "abs_err_surrogate": float(abs(log_z_surr - log_z_true)),
         "log_z_psis_ris": float(log_z_psis),
         "log_z_psis_err": float(err_psis),
+        "log_z_mc_err": float(diag_psis.get("log_z_mc_err", err_psis)) if isinstance(diag_psis, dict) else float("nan"),
+        "log_z_surrogate_err": float(diag_psis.get("log_z_surrogate_err", 0.0)) if isinstance(diag_psis, dict) else float("nan"),
         "abs_err_psis_ris": float(abs(log_z_psis - log_z_true)),
         "pareto_k": pareto_k,
         "hmc_acceptance_rate": acc_rate,

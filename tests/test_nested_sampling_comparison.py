@@ -375,10 +375,12 @@ def _run_basis_benchmark(target_obj: Composite8DTarget, ref_samples: np.ndarray)
         total_time = t_fit + t_prod + t_ev
         bias = float(log_z - target_obj.log_z_true)
         ev_results[ev_key] = {
-            "label": ev_label,
+            "label": ev_label.replace("BASIS", "BASILAR"),
             "library": "basis",
             "log_z": float(log_z),
             "log_z_err": float(log_z_err),
+            "log_z_mc_err": float(diags.get("log_z_mc_err", log_z_err)),
+            "log_z_surrogate_err": float(diags.get("log_z_surrogate_err", 0.0)),
             "log_z_true": float(target_obj.log_z_true),
             "log_z_bias": bias,
             "abs_log_z_bias": abs(bias),

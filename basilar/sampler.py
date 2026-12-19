@@ -80,21 +80,41 @@ def _mcmc_adaptation_chunk_worker(args):
         else _WORKER_STATE["log_likelihood"]
     )
     results = []
-    for (
-        chain_id,
-        num_steps,
-        burn_in,
-        thinning,
-        initial_state,
-        method,
-        proposal_std,
-        hmc_steps,
-        step_size,
-        mass_diag,
-        tune,
-        seed,
-        initial_target_value,
-    ) in chain_specs:
+    for spec in chain_specs:
+        if len(spec) == 14:
+            (
+                chain_id,
+                num_steps,
+                burn_in,
+                thinning,
+                initial_state,
+                method,
+                proposal_std,
+                hmc_steps,
+                step_size,
+                mass_diag,
+                tune,
+                seed,
+                initial_target_value,
+                beta,
+            ) = spec
+        else:
+            (
+                chain_id,
+                num_steps,
+                burn_in,
+                thinning,
+                initial_state,
+                method,
+                proposal_std,
+                hmc_steps,
+                step_size,
+                mass_diag,
+                tune,
+                seed,
+                initial_target_value,
+            ) = spec
+            beta = 1.0
         results.append(
             _mcmc_chain_worker(
                 (
@@ -115,6 +135,7 @@ def _mcmc_adaptation_chunk_worker(args):
                     tune,
                     seed,
                     initial_target_value,
+                    beta,
                 )
             )
         )
@@ -131,7 +152,30 @@ def _mcmc_chain_worker(args):
     Worker function to run a single independent MCMC chain.
     """
     initial_target_value = None
-    if len(args) == 17:
+    beta = 1.0
+    if len(args) >= 18:
+        (
+            prior,
+            basis,
+            alpha,
+            log_likelihood,
+            chain_id,
+            num_steps,
+            burn_in,
+            thinning,
+            initial_state,
+            method,
+            proposal_std,
+            hmc_steps,
+            step_size,
+            mass_diag,
+            tune,
+            seed,
+            initial_target_value,
+            beta,
+        ) = args[:18]
+        beta = float(beta)
+    elif len(args) == 17:
         (
             prior,
             basis,
@@ -204,19 +248,27 @@ def _mcmc_chain_worker(args):
     # Freeze surrogate gradient function using snapshot basis/alpha or snapshot object
     if alpha is None and hasattr(basis, "gradient"):
 
-        def surrogate_grad(u):
+        def _raw_surrogate_grad(u):
             return basis.gradient(u)
 
     elif hasattr(basis, "contract_gradient"):
 
-        def surrogate_grad(u):
+        def _raw_surrogate_grad(u):
             return basis.contract_gradient(u, alpha)
 
     else:
 
-        def surrogate_grad(u):
+        def _raw_surrogate_grad(u):
             grad_phi = basis.gradient(u)
             return np.dot(alpha, grad_phi)
+
+    if beta != 1.0:
+
+        def surrogate_grad(u):
+            return beta * _raw_surrogate_grad(u)
+
+    else:
+        surrogate_grad = _raw_surrogate_grad
 
     method_lower = method.lower()
     target_accept = 0.50 if method_lower == "mala" else 0.65
@@ -256,7 +308,7 @@ def _mcmc_chain_worker(args):
             )
             theta_prop = prior.map_u_to_theta(u_prop)
             y_prop = log_likelihood(theta_prop)
-            log_alpha_mh = (y_prop - y_curr) - (K_prop - K_curr)
+            log_alpha_mh = beta * (y_prop - y_curr) - (K_prop - K_curr)
 
         elif step_mode == "mala":
             u_prop, log_q_prop_curr, log_q_curr_prop = Proposal.propose_mala(
@@ -273,13 +325,15 @@ def _mcmc_chain_worker(args):
             else:
                 theta_prop = prior.map_u_to_theta(u_prop)
                 y_prop = log_likelihood(theta_prop)
-                log_alpha_mh = (y_prop - y_curr) + log_q_curr_prop - log_q_prop_curr
+                log_alpha_mh = (
+                    beta * (y_prop - y_curr) + log_q_curr_prop - log_q_prop_curr
+                )
 
         elif step_mode == "imh":
             u_prop, lq_curr, lq_prop = Proposal.propose_imh(u_curr, basis, rng=rng)
             theta_prop = prior.map_u_to_theta(u_prop)
             y_prop = log_likelihood(theta_prop)
-            log_alpha_mh = (y_prop - lq_prop) - (y_curr - lq_curr)
+            log_alpha_mh = beta * (y_prop - y_curr) - (lq_prop - lq_curr)
 
         elif step_mode == "neutra_hmc":
             (
@@ -307,8 +361,9 @@ def _mcmc_chain_worker(args):
                 theta_prop = prior.map_u_to_theta(u_prop)
                 y_prop = log_likelihood(theta_prop)
                 log_alpha_mh = (
-                    (y_prop - lq_prop + lp_base_prop)
-                    - (y_curr - lq_curr + lp_base_curr)
+                    beta * (y_prop - y_curr)
+                    - (lq_prop - lq_curr)
+                    + (lp_base_prop - lp_base_curr)
                     - (K_prop - K_curr)
                 )
         else:
@@ -370,6 +425,7 @@ class Sampler:
         output_directory=None,
         seed=None,
         surrogate=None,
+        vectorized=False,
     ):
         """
         Initialize the Sampler.
@@ -384,6 +440,10 @@ class Sampler:
             seed (int, optional): Random seed for reproducible adaptation, production
                                   sampling, and stochastic evidence estimation.
             surrogate (BaseSurrogate, optional): Pre-built surrogate (e.g. `FlowSurrogate`).
+            vectorized (bool): If True, serial batch evaluations pass the full (M, N) array
+                               `theta_batch` directly to `log_likelihood(theta_batch)` instead
+                               of looping point-by-point. Single-point calls (e.g., MCMC workers)
+                               still pass shape (N,), so vectorized callables should accept both.
         """
         if surrogate is None and isinstance(basis, BaseSurrogate):
             surrogate = basis
@@ -396,6 +456,7 @@ class Sampler:
         self.lmbda = lmbda
         self.output_directory = output_directory
         self.seed = seed
+        self.vectorized = bool(vectorized)
         self._rng = np.random.default_rng(seed) if seed is not None else None
 
         if surrogate is not None:
@@ -928,6 +989,13 @@ class Sampler:
                 return np.array(results, dtype=float)
             else:
                 theta_batch = self.map_u_to_theta(U_batch)
+                if self.vectorized:
+                    vals = np.asarray(self.log_likelihood(theta_batch), dtype=float).ravel()
+                    if len(vals) != M:
+                        raise ValueError(
+                            f"Vectorized log_likelihood returned {len(vals)} values for batch size {M}."
+                        )
+                    return vals
                 return np.array(
                     [self.log_likelihood(theta) for theta in theta_batch],
                     dtype=float,
@@ -945,9 +1013,57 @@ class Sampler:
                 e,
             )
             theta_batch = self.map_u_to_theta(U_batch)
+            if self.vectorized:
+                vals = np.asarray(self.log_likelihood(theta_batch), dtype=float).ravel()
+                if len(vals) != M:
+                    raise ValueError(
+                        f"Vectorized log_likelihood returned {len(vals)} values for batch size {M}."
+                    )
+                return vals
             return np.array(
                 [self.log_likelihood(theta) for theta in theta_batch], dtype=float
             )
+
+    def _de_mc_step(self, U, y, beta, rng, n_jobs=1, pool=None):
+        """
+        Perform one Differential-Evolution MCMC (DE-MC) global mode-jumping step
+        on the walker ensemble U in [0, 1]^N (Ter Braak, 2006).
+
+        Uses symmetric cross-walker proposals alternating between stretch jumps
+        (gamma = 2.38 / sqrt(2N)) and full mode swaps (gamma = 1.0), respecting
+        reflective/periodic boundaries and exact (tempered) MH acceptance.
+        """
+        N, dim = U.shape
+        if N < 3:
+            return U.copy(), y.copy(), 1.0
+
+        boundaries = getattr(self.prior, "boundaries", None)
+        gamma_stretch = 2.38 / math.sqrt(2.0 * dim)
+        U_prop = np.empty_like(U)
+        for m in range(N):
+            # Sample two distinct partner indices != m
+            r1 = int(rng.integers(0, N - 1))
+            if r1 >= m:
+                r1 += 1
+            r2 = int(rng.integers(0, N - 2))
+            skip_a, skip_b = (m, r1) if m < r1 else (r1, m)
+            if r2 >= skip_a:
+                r2 += 1
+            if r2 >= skip_b:
+                r2 += 1
+            gamma = 1.0 if float(rng.uniform(0.0, 1.0)) < 0.2 else gamma_stretch
+            eps = rng.normal(0.0, 1e-4, size=dim)
+            u_cand = U[m] + gamma * (U[r1] - U[r2]) + eps
+            U_prop[m] = Proposal.apply_boundaries(u_cand, boundaries=boundaries)
+
+        y_prop = self._evaluate_target_batch(U_prop, n_jobs=n_jobs, pool=pool)
+        log_alpha = beta * (y_prop - y)
+        acc_mask = np.log(rng.uniform(0.0, 1.0, size=N)) < log_alpha
+        U_next = U.copy()
+        y_next = y.copy()
+        U_next[acc_mask] = U_prop[acc_mask]
+        y_next[acc_mask] = y_prop[acc_mask]
+        return U_next, y_next, float(np.mean(acc_mask))
 
     def map_u_to_theta(self, u):
         """
@@ -1106,6 +1222,9 @@ class Sampler:
         subspace_method="auto",
         subspace_update_interval=5,
         adapt_mcmc_steps=None,
+        initial_beta=1.0,
+        tempering_iters=0,
+        de_jump_prob=0.0,
         pool=None,
     ):
         """
@@ -1179,6 +1298,16 @@ class Sampler:
                 f"Unknown expansion_strategy '{expansion_strategy}'. Choose from {valid_exp_strategies}."
             )
 
+        initial_beta = float(initial_beta)
+        if not (0.0 < initial_beta <= 1.0):
+            raise ValueError("initial_beta must be in (0.0, 1.0].")
+        tempering_iters = int(tempering_iters)
+        if tempering_iters < 0:
+            raise ValueError("tempering_iters must be >= 0.")
+        de_jump_prob = float(de_jump_prob)
+        if not (0.0 <= de_jump_prob <= 1.0):
+            raise ValueError("de_jump_prob must be in [0.0, 1.0].")
+
         # Reset history for a fresh adaptation run
         self.history = []
 
@@ -1245,6 +1374,7 @@ class Sampler:
                     "uniform_pool_size": int(len(U_init)),
                     "basis_size": int(self.surrogate.J),
                     "nnz_coefficients": int(np.sum(np.abs(alpha) > 1e-10)),
+                    "beta": float(initial_beta if (tempering_iters > 0 and initial_beta < 1.0) else 1.0),
                 }
             )
             prev_multi_indices = (
@@ -1274,9 +1404,33 @@ class Sampler:
                 # Generate independent reproducible seeds for each chain regardless of n_jobs
                 seeds = rng.integers(0, 2**31 - 1, size=N).tolist()
 
-                # Evolve chains by 1 step (chunked per worker to avoid re-pickling basis/alpha N times)
-                use_pool = pool is not None and N > 1
-                if use_pool:
+                # Geometric inverse-temperature ramp for optional annealed exploration
+                is_tempered = (
+                    tempering_iters > 0
+                    and k <= tempering_iters
+                    and initial_beta < 1.0
+                )
+                if is_tempered:
+                    beta_k = float(
+                        initial_beta ** (1.0 - float(k - 1) / float(tempering_iters))
+                    )
+                else:
+                    beta_k = 1.0
+
+                did_de_jump = (
+                    de_jump_prob > 0.0
+                    and N >= 3
+                    and float(rng.uniform(0.0, 1.0)) < de_jump_prob
+                )
+
+                # Evolve chains by 1 step (DE-MC global jump or chunked HMC/MALA/Flow step)
+                use_pool = (not did_de_jump) and (pool is not None and N > 1)
+                if did_de_jump:
+                    U, y, de_acc = self._de_mc_step(
+                        U, y, beta_k, rng, n_jobs=n_jobs, pool=pool
+                    )
+                    acceptances = de_acc * float(N)
+                elif use_pool:
                     try:
                         n_procs = resolve_pool_size(pool, n_jobs)
                         n_chunks = min(N, max(1, int(n_procs)))
@@ -1317,6 +1471,7 @@ class Sampler:
                                 False,
                                 seeds[m],
                                 y[m],
+                                beta_k,
                             )
                             for m in range(N)
                         ]
@@ -1342,7 +1497,9 @@ class Sampler:
                         )
                         use_pool = False
 
-                if use_pool:
+                if did_de_jump:
+                    pass
+                elif use_pool:
                     U_next = np.zeros_like(U)
                     y_next = np.zeros_like(y)
                     acceptances = 0
@@ -1369,9 +1526,14 @@ class Sampler:
                         step_acc = 0
 
                         if method == "hmc":
+                            _flow_grad = (
+                                (lambda u_in: beta_k * snap.gradient(u_in))
+                                if beta_k != 1.0
+                                else snap.gradient
+                            )
                             U_prop, K_curr, K_prop = Proposal.propose_hmc_batched(
                                 U,
-                                snap.gradient,
+                                _flow_grad,
                                 dim,
                                 mass_diag,
                                 hmc_steps,
@@ -1382,7 +1544,7 @@ class Sampler:
                             y_prop = self._evaluate_target_batch(
                                 U_prop, n_jobs=1, pool=None
                             )
-                            log_alpha_mh = (y_prop - y) - (K_prop - K_curr)
+                            log_alpha_mh = beta_k * (y_prop - y) - (K_prop - K_curr)
                             acc_mask = (
                                 np.log(batch_rng.uniform(0.0, 1.0, size=N))
                                 < log_alpha_mh
@@ -1394,7 +1556,7 @@ class Sampler:
                             y_prop = self._evaluate_target_batch(
                                 U_prop, n_jobs=1, pool=None
                             )
-                            log_alpha_mh = (y_prop - Lq_prop) - (y - Lq_curr)
+                            log_alpha_mh = beta_k * (y_prop - y) - (Lq_prop - Lq_curr)
                             acc_mask = (
                                 np.log(batch_rng.uniform(0.0, 1.0, size=N))
                                 < log_alpha_mh
@@ -1425,8 +1587,9 @@ class Sampler:
                                 )
                             log_alpha_mh = np.full(N, -np.inf, dtype=float)
                             log_alpha_mh[valid] = (
-                                (y_prop[valid] - Lq_prop[valid] + Lp_base_prop[valid])
-                                - (y[valid] - Lq_curr[valid] + Lp_base_curr[valid])
+                                beta_k * (y_prop[valid] - y[valid])
+                                - (Lq_prop[valid] - Lq_curr[valid])
+                                + (Lp_base_prop[valid] - Lp_base_curr[valid])
                                 - (K_prop[valid] - K_curr[valid])
                             )
                             acc_mask = (
@@ -1448,8 +1611,8 @@ class Sampler:
                                 )
                                 U_prop[do_imh] = u_i
                                 y_prop[do_imh] = y_i
-                                log_alpha_mh[do_imh] = (y_i - lqp_i) - (
-                                    y[do_imh] - lqc_i
+                                log_alpha_mh[do_imh] = beta_k * (y_i - y[do_imh]) - (
+                                    lqp_i - lqc_i
                                 )
                             do_hmc = ~do_imh
                             if np.any(do_hmc):
@@ -1480,8 +1643,9 @@ class Sampler:
                                     U_prop[val_idx] = u_h[val_h]
                                     y_prop[val_idx] = y_h
                                     log_alpha_mh[val_idx] = (
-                                        (y_h - lqp_h[val_h] + lbp_h[val_h])
-                                        - (y[val_idx] - lqc_h[val_h] + lbc_h[val_h])
+                                        beta_k * (y_h - y[val_idx])
+                                        - (lqp_h[val_h] - lqc_h[val_h])
+                                        + (lbp_h[val_h] - lbc_h[val_h])
                                         - (kp_h[val_h] - kc_h[val_h])
                                     )
                             acc_mask = (
@@ -1524,6 +1688,7 @@ class Sampler:
                             False,
                             seeds[m],
                             y[m],
+                            beta_k,
                         )
                         for m in range(N)
                     ]
@@ -1742,8 +1907,9 @@ class Sampler:
                 acc_rate = acceptances / N
 
                 # Dynamic global proposal parameter tuning during adaptation
+                # (skip on DE-MC iterations so HMC/MALA step size is never distorted)
                 target_accept = 0.50 if method == "mala" else 0.65
-                if method != "imh":
+                if method != "imh" and not did_de_jump:
                     adjustment = np.exp(acc_rate - target_accept)
                     adjustment = np.clip(adjustment, 0.8, 1.25)
                     if method in ("hmc", "neutra_hmc", "hybrid_flow"):
@@ -1764,12 +1930,15 @@ class Sampler:
                         "uniform_pool_size": int(len(U_init)),
                         "basis_size": int(self.surrogate.J),
                         "nnz_coefficients": int(np.sum(np.abs(alpha) > 1e-10)),
+                        "beta": float(beta_k),
+                        "de_jump": bool(did_de_jump),
                     }
                 )
 
                 self._logger.info(
-                    "Iter %d | logZ=%.6e | dZ=%.6e | dAlpha=%.6e | R2=%.6f | acc=%.4f | mse=%.6e | J=%d",
+                    "Iter %d | beta=%.3f | logZ=%.6e | dZ=%.6e | dAlpha=%.6e | R2=%.6f | acc=%.4f | mse=%.6e | J=%d",
                     k,
+                    beta_k,
                     log_Z,
                     delta_Z_rel,
                     delta_alpha_rel,
@@ -1779,8 +1948,13 @@ class Sampler:
                     int(self.surrogate.J),
                 )
 
-                # --- CHECK DI CONVERGENZA ---
-                if delta_Z_rel < tau_Z and delta_alpha_rel < tau_alpha and r2 > tau_R2:
+                # --- CHECK DI CONVERGENZA (gated until tempering completes: beta == 1.0) ---
+                if (
+                    not is_tempered
+                    and delta_Z_rel < tau_Z
+                    and delta_alpha_rel < tau_alpha
+                    and r2 > tau_R2
+                ):
                     patience_counter += 1
                 else:
                     patience_counter = 0
@@ -2580,6 +2754,8 @@ class Sampler:
         n_jobs=1,
         seed=None,
         pool=None,
+        n_qmc_replicates=8,
+        qmc_seed=42,
     ):
         """
         Estimate the exact target log-evidence log(Z) on the unit hypercube [0, 1]^N
@@ -2648,19 +2824,39 @@ class Sampler:
                 "'ris', 'psis_ris', 'truncated_ris', 'bridge', 'forward_is', or 'surrogate'."
             )
 
-        log_z_surr = float(self.surrogate.compute_log_evidence(method=surrogate_method))
+        try:
+            surr_res = self.surrogate.compute_log_evidence(
+                method=surrogate_method,
+                return_err=True,
+                n_qmc_replicates=n_qmc_replicates,
+                qmc_seed=qmc_seed,
+            )
+            if isinstance(surr_res, tuple) and len(surr_res) == 2:
+                log_z_surr, log_z_surr_err = float(surr_res[0]), float(surr_res[1])
+            else:
+                log_z_surr, log_z_surr_err = float(surr_res), 0.0
+        except TypeError:
+            log_z_surr = float(
+                self.surrogate.compute_log_evidence(method=surrogate_method)
+            )
+            log_z_surr_err = 0.0
 
         if method_lower == "surrogate":
             diags = {
                 "method": "surrogate",
                 "surrogate_method": surrogate_method,
                 "log_z_surrogate": log_z_surr,
+                "log_z_surrogate_err": log_z_surr_err,
                 "pareto_k": 0.0,
                 "ess_weights": np.nan,
                 "iact_weights": 1.0,
                 "n_extra_evals": 0,
             }
-            return (log_z_surr, 0.0, diags) if return_diagnostics else (log_z_surr, 0.0)
+            return (
+                (log_z_surr, log_z_surr_err, diags)
+                if return_diagnostics
+                else (log_z_surr, log_z_surr_err)
+            )
 
         if method_lower == "forward_is":
             is_seed = self._resolve_seed(seed)
@@ -2681,6 +2877,7 @@ class Sampler:
                 pool=pool,
             )
             diags["surrogate_method"] = surrogate_method
+            diags["log_z_surrogate_err"] = log_z_surr_err
             return (
                 (log_z, log_z_err, diags) if return_diagnostics else (log_z, log_z_err)
             )
@@ -2729,6 +2926,7 @@ class Sampler:
                 seed=trunc_seed,
             )
             diags["surrogate_method"] = surrogate_method
+            diags.setdefault("log_z_surrogate_err", 0.0)
             return (
                 (log_z, log_z_err, diags) if return_diagnostics else (log_z, log_z_err)
             )
@@ -2749,6 +2947,7 @@ class Sampler:
                 pool=pool,
             )
             diags["surrogate_method"] = surrogate_method
+            diags["log_z_surrogate_err"] = log_z_surr_err
             return (
                 (log_z, log_z_err, diags) if return_diagnostics else (log_z, log_z_err)
             )
@@ -2760,9 +2959,11 @@ class Sampler:
             # Normalized flow density q_phi integrates to 1.0 identically (log Z_tilde = 0.0)
             y_surr = self.surrogate.log_prob(u_arr)
             log_z_ris_base = 0.0
+            eff_surr_err = 0.0
         else:
             y_surr = self.surrogate.evaluate(u_arr)
             log_z_ris_base = log_z_surr
+            eff_surr_err = log_z_surr_err
         raw_log_w = y_surr - y_arr
         m = len(raw_log_w)
 
@@ -2789,14 +2990,17 @@ class Sampler:
         iact_w = chain_aware_iact(norm_w, n_chains=n_chains)
         if m > 1:
             rel_std = float(np.std(norm_w, ddof=1))
-            log_z_err = float(rel_std * math.sqrt(iact_w / m))
+            log_z_mc_err = float(rel_std * math.sqrt(iact_w / m))
         else:
-            log_z_err = 0.0
+            log_z_mc_err = 0.0
+        log_z_err = float(math.hypot(log_z_mc_err, eff_surr_err))
 
         diags = {
             "method": method_lower,
             "surrogate_method": surrogate_method,
             "log_z_surrogate": log_z_surr,
+            "log_z_surrogate_err": float(eff_surr_err),
+            "log_z_mc_err": float(log_z_mc_err),
             "pareto_k": pareto_k_val,
             "ess_weights": float(weight_ess(active_log_w)),
             "iact_weights": float(iact_w),
@@ -2849,6 +3053,9 @@ class Sampler:
         subspace_method="auto",
         subspace_update_interval=5,
         adapt_mcmc_steps=None,
+        initial_beta=1.0,
+        tempering_iters=0,
+        de_jump_prob=0.0,
         pool=None,
     ):
         """
@@ -2942,6 +3149,9 @@ class Sampler:
                 subspace_method=subspace_method,
                 subspace_update_interval=subspace_update_interval,
                 adapt_mcmc_steps=adapt_mcmc_steps,
+                initial_beta=initial_beta,
+                tempering_iters=tempering_iters,
+                de_jump_prob=de_jump_prob,
                 pool=shared_pool,
             )
 

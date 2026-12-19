@@ -258,6 +258,8 @@ def test_timing_and_scaling_benchmark_2_to_256d():
                 "log_z_true": float(logz_true),
                 "log_z_psis_ris": float(logz_psis),
                 "log_z_err": float(logz_err),
+                "log_z_mc_err": float(diags_ris.get("log_z_mc_err", logz_err)),
+                "log_z_surrogate_err": float(diags_ris.get("log_z_surrogate_err", 0.0)),
                 "log_z_bias_psis_ris": dlogz_psis,
                 "abs_log_z_bias_psis_ris": abs_dlogz_psis,
                 "psis_pareto_k": float(diags_ris["pareto_k"]),
