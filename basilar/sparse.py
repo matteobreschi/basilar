@@ -820,7 +820,10 @@ def select_adaptive_candidates(
         return np.zeros((0, D), dtype=int)
 
     # 4. Evaluate candidate columns and rank by OMP correlation |<phi_c, r>| / ||phi_c||
-    cand_basis = basis.__class__(dimension=D, multi_indices=candidates)
+    cand_kwargs = {"dimension": D, "multi_indices": candidates}
+    if hasattr(basis, "family_names"):
+        cand_kwargs["families"] = list(basis.family_names)
+    cand_basis = basis.__class__(**cand_kwargs)
     Phi_cand = cand_basis.evaluate(u_points, pool=pool)
     norms = np.linalg.norm(Phi_cand, axis=0)
     omp_scores = np.abs(residuals @ Phi_cand) / (np.maximum(norms, 1e-15) * r_norm)

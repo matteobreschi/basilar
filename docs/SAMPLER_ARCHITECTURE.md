@@ -11,7 +11,7 @@ flowchart TD
         INIT["Sampler.__init__\nsets Prior, Surrogate or FlowSurrogate, RNG, logger\noptional vectorized=True for (M, N) batch calls"]
         SURR_TYPE{"Surrogate Type"}
         BASIS_MOD["Surrogate (surrogate.py)\n+ OrthonormalBasis (basis.py: Fourier, Legendre, Haar, Walsh, BSpline, Simplex)\n+ ActiveSubspaceBasis (subspace.py)"]
-        FLOW_MOD["FlowSurrogate (flow.py)\nLogit + CouplingNSF (glasflow) + residual_basis\nsnapshot: _FlowSnapshot"]
+        FLOW_MOD["FlowSurrogate & SubspaceFlowSurrogate (flow.py)\nLogit + CouplingNSF | Circular RQS (boundaries='periodic')\n+ optional residual_basis / ActiveSubspace W1 + additive Legendre"]
         POOL_CTX["Sampler.parallel_pool (parallel.py)\ncreate_mp_pool (forkserver/spawn, _WORKER_STATE)\nor MPICommPool (SPMD bcast_state)"]
 
         USER --> INIT --> SURR_TYPE
@@ -21,7 +21,7 @@ flowchart TD
     end
 
     subgraph ENTRY["Entry Point: Sampler.sample(...)"]
-        SAMPLE_CALL["Sampler.sample(num_samples, num_steps, method='auto', ...)\n_resolve_sampling_method() -> hmc | mala | imh | neutra_hmc | hybrid_flow\nsplits seed -> fit_seed, prod_seed"]
+        SAMPLE_CALL["Sampler.sample(num_samples, num_steps, method='auto', ..., adapt_mass_matrix=False, jitter_steps=False, surrogate_clip_range=500.0, bulk_weight_gamma=0.0, max_tree_depth='auto', mass_matrix_type='diagonal')\n_resolve_sampling_method() -> hmc | mala | imh | neutra_hmc | hybrid_flow | surrogate_nuts | neutra_nuts\nsplits seed -> fit_seed, prod_seed"]
     end
 
     POOL_CTX --> SAMPLE_CALL
@@ -44,10 +44,10 @@ flowchart TD
         P2_BATCH["Batched Serial Flow\nProposal.propose_*_batched"]
         P2_SER["Serial Loop\n_mcmc_chain_worker"]
 
-        P2_PROP["Proposal Kernels (proposal.py)\n- hmc: boundary_reflecting_leapfrog + surrogate.gradient\n- mala: drift + wrapped/reflective check\n- imh: FlowSurrogate.sample_and_log_prob\n- neutra_hmc: leapfrog in latent z_unc\n- hybrid_flow: 20% imh + 80% neutra_hmc\n+ Exact MH acceptance against log_likelihood(Prior.map_u_to_theta(u'))"]
+        P2_PROP["Proposal Kernels (proposal.py)\n- hmc: boundary_reflecting_leapfrog (diag) | dense_boundary_reflecting_leapfrog (dense, M^-1-orthogonal)\n- surrogate_nuts / neutra_nuts: Betancourt (2017) multinomial NUTS + exact outer residual MH (<=1 eval/step)\n- mala: drift + wrapped/reflective check\n- imh: FlowSurrogate.sample_and_log_prob\n- neutra_hmc: leapfrog in latent z_unc\n- hybrid_flow: 20% imh + 80% neutra_hmc\n+ Exact MH acceptance against log_likelihood(Prior.map_u_to_theta(u'))"]
 
         P2_UNIF{"resample_uniform?"}
-        P2_PRUNE["Draw uniform batch -> evaluate -> Sampler._prune_uniform_pool\nhybrid (leverage + residual) | leverage | fifo | unbounded"]
+        P2_PRUNE["Draw uniform or epistemic active anchors -> evaluate -> Sampler._prune_uniform_pool\nuniform | epistemic (20% defense + leverage/uncertainty) ; hybrid | leverage | fifo | unbounded"]
         P2_COMB["U_combined = vstack(U_init, U), y_combined = concat(y_init, y)"]
 
         P2_SUB{"adapt_subspace & interval?"}
@@ -90,8 +90,8 @@ flowchart TD
     subgraph PHASE3["Phase 3: Production Sampling in Sampler.sample_production"]
         P3_INIT["Init n_chains states:\ninitial_state | warm-start from history[-1] | uniform"]
         P3_SNAP["Freeze surrogate snapshot:\n(basis, alpha) or FlowSurrogate.get_snapshot()\noptional assess_multimodality() -> prod p_DE in [0.10, 0.35]"]
-        P3_WORK["Run chains (independent or lock-step DE-MC if de_jump_prob > 0/'auto')\nvia MPICommPool or Pool.imap_unordered or serial\n- burn_in + optional windowed tuning (tune=True)\n- thinning"]
-        P3_DIAG["utils.mcmc_diagnostics (gelman_rubin R-hat, ESS, IACT)\n_maybe_save_production_artifacts (postprocessing / plots)"]
+        P3_WORK["Run chains (independent or lock-step DE-MC if de_jump_prob > 0/'auto')\nvia MPICommPool | Pool.imap_unordered | lock-step batched serial basis (vectorized=True)\n- burn_in + per-step continuous Dual Averaging (tune=True)\n- thinning + optional jitter_steps"]
+        P3_DIAG["utils.mcmc_diagnostics (R-hat, Split R-hat, ESS, Bulk/Tail ESS, IACT)\n_maybe_save_production_artifacts (postprocessing / plots)"]
         P3_OUT["Return (samples, target_values)"]
 
         P3_INIT --> P3_SNAP --> P3_WORK --> P3_DIAG --> P3_OUT
@@ -103,6 +103,7 @@ flowchart TD
         P4_IN["Input: production (samples, target_values) or history[-1]"]
         P4_SURR["surrogate.compute_log_evidence(method, return_err=True)\nauto -> exact | quadrature | sparse_grid | laplace_mc | mc | active_subspace\n(Owen-scrambled Sobol replicates -> log_z_surrogate_err)"]
         P4_METHOD{"Debiasing Method"}
+        P4_AUTO["auto (0 extra evals)\npsis_ris -> fallback to truncated_ris if k>=0.7, low ESS, or high QMC SE"]
         P4_RIS["ris / psis_ris\n0 extra evals; psis_smooth_log_weights\nSE = hypot(se_mc_iact, se_qmc)"]
         P4_TRIS["truncated_ris (thm)\n0 extra evals; HPD ellipsoid + Sobol QMC"]
         P4_BRIDGE["bridge (Meng-Wong 1996)\n0 extra evals (history[0]) or logit-normal/flow mixture"]
@@ -110,6 +111,7 @@ flowchart TD
         P4_OUT["Return (log_Z, log_Z_err, diagnostics)\nwith chain_aware_iact, weight_ess, pareto_k, log_z_surrogate_err"]
 
         P4_IN --> P4_SURR --> P4_METHOD
+        P4_METHOD --> P4_AUTO --> P4_OUT
         P4_METHOD --> P4_RIS --> P4_OUT
         P4_METHOD --> P4_TRIS --> P4_OUT
         P4_METHOD --> P4_BRIDGE --> P4_OUT

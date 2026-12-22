@@ -15,6 +15,9 @@ from .utils import (
     default_ilr_basis,
     ilr,
     ilr_inv,
+    split_r_hat,
+    bulk_ess,
+    tail_ess,
 )
 
 from .basis import (
@@ -23,6 +26,7 @@ from .basis import (
     OrthonormalBasis,
     FourierBasis,
     LegendreBasis,
+    MixedOrthonormalBasis,
     HaarBasis,
     WalshBasis,
     BSplineLinearBasis,
@@ -50,7 +54,7 @@ from .priors import (
 )
 
 from .surrogate import BaseSurrogate, BasisSurrogate, Surrogate
-from .flow import FlowSurrogate
+from .flow import FlowSurrogate, SubspaceFlowSurrogate
 
 from .proposal import (
     reflect_boundaries,
@@ -81,6 +85,9 @@ __all__ = [
     "default_ilr_basis",
     "ilr",
     "ilr_inv",
+    "split_r_hat",
+    "bulk_ess",
+    "tail_ess",
     
     # Bases & Sparse/Subspace Extensions
     "generate_multi_indices",
@@ -88,6 +95,7 @@ __all__ = [
     "OrthonormalBasis",
     "FourierBasis",
     "LegendreBasis",
+    "MixedOrthonormalBasis",
     "HaarBasis",
     "WalshBasis",
     "BSplineLinearBasis",
@@ -111,6 +119,7 @@ __all__ = [
     "BasisSurrogate",
     "Surrogate",
     "FlowSurrogate",
+    "SubspaceFlowSurrogate",
     
     # Sampler
     "reflect_boundaries",

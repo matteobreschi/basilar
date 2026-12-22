@@ -3,6 +3,7 @@ import itertools
 import math
 import warnings
 import numpy as np
+from scipy.linalg import cho_factor, cho_solve
 from scipy.special import logsumexp, roots_legendre
 from scipy.stats import qmc
 
@@ -11,6 +12,51 @@ def _log_cosh(r):
     """Overflow-safe computation of log(cosh(r)) for any real r."""
     r = abs(float(r))
     return r + np.log1p(np.exp(-2.0 * r)) - np.log(2.0)
+
+
+def _apply_soft_floor_and_weights(
+    target_vals,
+    weights=None,
+    clip_range=None,
+    soft_scale=1.0,
+    bulk_weight_gamma=0.0,
+    bulk_weight_floor=0.1,
+):
+    """
+    Apply an optional C^infinity soft lower floor and mild bulk-emphasizing
+    regression weights to protect polynomial surrogates from extreme negative
+    log-likelihood outliers without distorting the posterior bulk.
+
+    Note: Exact MH acceptance and evidence debiasing always use raw unfloored
+    log-likelihood values.
+    """
+    y = np.asarray(target_vals, dtype=float)
+    w = None if weights is None else np.asarray(weights, dtype=float).copy()
+    if len(y) == 0:
+        return y, w
+
+    y_eff = y
+    if clip_range is not None:
+        clip_r = float(clip_range)
+        y_max = float(np.max(y))
+        y_min = float(np.min(y))
+        if clip_r > 0.0 and (y_max - y_min) > clip_r:
+            y_floor = y_max - clip_r
+            s = max(float(soft_scale), 1e-6)
+            # Smooth C^infty lower floor approximating max(y, y_floor):
+            #   y >> y_floor -> y,   y << y_floor -> y_floor.
+            y_eff = y_floor + s * np.logaddexp(0.0, (y - y_floor) / s)
+
+    gamma = float(bulk_weight_gamma)
+    if gamma > 0.0:
+        eps0 = float(np.clip(bulk_weight_floor, 0.0, 1.0))
+        y_eff_max = float(np.max(y_eff))
+        bw = eps0 + (1.0 - eps0) * np.exp(
+            np.clip(gamma * (y_eff - y_eff_max), -50.0, 0.0)
+        )
+        w = bw if w is None else (w * bw)
+
+    return y_eff, w
 
 
 def _clenshaw_curtis_1d(level):
@@ -263,6 +309,9 @@ class Surrogate(BaseSurrogate):
                 }
             )
 
+        if hasattr(self.basis, "family_names"):
+            basis_kwargs["families"] = list(self.basis.family_names)
+
         new_basis = self.basis.__class__(**basis_kwargs)
         self.update_basis(new_basis)
 
@@ -439,16 +488,25 @@ class Surrogate(BaseSurrogate):
 
         return res
 
-    def fit_ridge(self, u_points, target_vals, lmbda=1e-6, weights=None, pool=None):
+    def fit_ridge(
+        self,
+        u_points,
+        target_vals,
+        lmbda=1e-6,
+        weights=None,
+        clip_range=None,
+        soft_scale=1.0,
+        bulk_weight_gamma=0.0,
+        bulk_weight_floor=0.1,
+        pool=None,
+    ):
         """
         Fit the surrogate coefficients using discrete Ridge regression,
-        optionally with importance weights to correct for non-uniform sampling.
+        optionally with importance weights to correct for non-uniform sampling
+        and an optional C^infinity soft lower floor + bulk weighting to prevent
+        Runge/Gibbs ringing from extreme negative log-likelihood outliers.
 
-        When samples come from MCMC targeting p(u) ∝ exp(L(u)), pass
-        weights w_m ∝ exp(-y_m) to project onto the uniform Lebesgue measure,
-        restoring the orthonormality of the basis.
-
-        Solves: (Φ^T W Φ + λI) α = Φ^T W y
+        Solves: (Φ^T W Φ + λG) α = Φ^T W y_eff
 
         Parameters:
             u_points (array-like): Points in [0, 1]^N of shape (M, N).
@@ -456,6 +514,11 @@ class Surrogate(BaseSurrogate):
             lmbda (float): Ridge regularization parameter.
             weights (array-like, optional): Importance weights of shape (M,).
                                             If None, all weights are equal (uniform sampling).
+            clip_range (float, optional): If set and (y_max - y_min) > clip_range,
+                soft-floors target values around y_max - clip_range for surrogate fitting.
+            soft_scale (float): Smoothness scale s for the soft floor.
+            bulk_weight_gamma (float): Mild bulk-weight decay rate >= 0 (0 disables).
+            bulk_weight_floor (float): Minimum relative bulk weight in [0, 1].
             pool (multiprocessing.Pool, optional): Pre-existing pool for parallel evaluation.
 
         Returns:
@@ -472,23 +535,38 @@ class Surrogate(BaseSurrogate):
         if len(target_vals) != M:
             raise ValueError("Size of target_vals must match the number of points.")
 
+        if weights is not None and len(weights) != M:
+            raise ValueError("Size of weights must match the number of points.")
+
+        y_eff, w_eff = _apply_soft_floor_and_weights(
+            target_vals,
+            weights=weights,
+            clip_range=clip_range,
+            soft_scale=soft_scale,
+            bulk_weight_gamma=bulk_weight_gamma,
+            bulk_weight_floor=bulk_weight_floor,
+        )
+
         Phi = self.basis.evaluate(u_points, pool=pool)  # Shape (M, J)
         G = self.basis.get_gram_matrix()
 
-        if weights is not None:
-            w = np.asarray(weights, dtype=float)
-            if len(w) != M:
-                raise ValueError("Size of weights must match the number of points.")
-            # Weighted normal equations: (Phi^T W Phi + lambda G) alpha = Phi^T W y
-            WPhi = w[:, np.newaxis] * Phi  # (M, J) — each row scaled by w_m
+        if w_eff is not None:
+            # Weighted normal equations: (Phi^T W Phi + lambda G) alpha = Phi^T W y_eff
+            WPhi = w_eff[:, np.newaxis] * Phi  # (M, J)
             lhs = np.matmul(Phi.T, WPhi) + lmbda * G
-            rhs = np.matmul(WPhi.T, target_vals)
+            rhs = np.matmul(WPhi.T, y_eff)
         else:
-            # Unweighted: (Phi^T Phi + lambda G) alpha = Phi^T y
+            # Unweighted: (Phi^T Phi + lambda G) alpha = Phi^T y_eff
             lhs = np.matmul(Phi.T, Phi) + lmbda * G
-            rhs = np.matmul(Phi.T, target_vals)
+            rhs = np.matmul(Phi.T, y_eff)
 
-        self.alpha = np.linalg.solve(lhs, rhs)
+        # Prefer Cholesky solve for SPD normal equations; fall back gracefully
+        # if numerical ill-conditioning makes lhs slightly indefinite.
+        try:
+            c_fac = cho_factor(lhs, lower=True, check_finite=False)
+            self.alpha = cho_solve(c_fac, rhs, check_finite=False)
+        except np.linalg.LinAlgError:
+            self.alpha = np.linalg.solve(lhs, rhs)
         return self.alpha
 
     def fit_lasso(
@@ -506,6 +584,10 @@ class Surrogate(BaseSurrogate):
         prune_tol=1e-8,
         penalty_weights=None,
         ebic_gamma=0.5,
+        clip_range=None,
+        soft_scale=1.0,
+        bulk_weight_gamma=0.0,
+        bulk_weight_floor=0.1,
         pool=None,
     ):
         """
@@ -546,6 +628,15 @@ class Surrogate(BaseSurrogate):
         if len(target_vals) != M:
             raise ValueError("Size of target_vals must match the number of points.")
 
+        y_eff, w_eff = _apply_soft_floor_and_weights(
+            target_vals,
+            weights=weights,
+            clip_range=clip_range,
+            soft_scale=soft_scale,
+            bulk_weight_gamma=bulk_weight_gamma,
+            bulk_weight_floor=bulk_weight_floor,
+        )
+
         Phi = self.basis.evaluate(u_points, pool=pool)
         G = self.basis.get_gram_matrix()
 
@@ -560,11 +651,11 @@ class Surrogate(BaseSurrogate):
 
         alpha, info = lasso_path_select(
             Phi,
-            target_vals,
+            y_eff,
             G=G,
             lmbda_l1=lmbda_l1,
             lmbda_l2=lmbda_l2,
-            weights=weights,
+            weights=w_eff,
             selection=selection,
             n_lambdas=n_lambdas,
             min_lambda_ratio=min_lambda_ratio,
@@ -631,10 +722,13 @@ class Surrogate(BaseSurrogate):
         else:
             kept_indices = indices[kept_rows]
 
-        new_basis = self.basis.__class__(
-            dimension=self.dimension,
-            multi_indices=kept_indices,
-        )
+        prune_kwargs = {
+            "dimension": self.dimension,
+            "multi_indices": kept_indices,
+        }
+        if hasattr(self.basis, "family_names"):
+            prune_kwargs["families"] = list(self.basis.family_names)
+        new_basis = self.basis.__class__(**prune_kwargs)
         self.update_basis(new_basis)
         return self.alpha
 
@@ -679,10 +773,13 @@ class Surrogate(BaseSurrogate):
             return new_cands
 
         combined = np.vstack([self.basis.multi_indices, new_cands])
-        new_basis = self.basis.__class__(
-            dimension=self.dimension,
-            multi_indices=combined,
-        )
+        exp_kwargs = {
+            "dimension": self.dimension,
+            "multi_indices": combined,
+        }
+        if hasattr(self.basis, "family_names"):
+            exp_kwargs["families"] = list(self.basis.family_names)
+        new_basis = self.basis.__class__(**exp_kwargs)
         self.update_basis(new_basis)
         return new_cands
 
@@ -883,10 +980,16 @@ class Surrogate(BaseSurrogate):
             return self._compute_log_evidence_laplace_mc()
         return float(shift + np.log(signed_sum))
 
-    def _build_laplace_mixture(self, n_probe=512):
+    def _build_laplace_mixture(self, n_probe=512, extra_starts=None):
         """
         Construct a deterministic Laplace-informed defensive Gaussian + Uniform
         mixture proposal on R^d covering the surrogate modes inside [0, 1]^d.
+
+        Parameters:
+            n_probe (int): Number of Sobol probe points.
+            extra_starts (array-like, optional): Additional candidate points in [0, 1]^d
+                (e.g. adapted walkers) evaluated on the surrogate at zero target cost so
+                narrow secondary modes are not missed.
 
         Returns:
             tuple: (modes_list, dynamic_range)
@@ -904,6 +1007,18 @@ class Surrogate(BaseSurrogate):
 
         if isinstance(self.basis, (HaarBasis, WalshBasis)):
             return [], dyn_range
+
+        if extra_starts is not None:
+            extra_arr = np.asarray(extra_starts, dtype=float)
+            if extra_arr.ndim == 1 and len(extra_arr) == d:
+                extra_arr = extra_arr[None, :]
+            elif extra_arr.ndim == 3:
+                extra_arr = extra_arr.reshape(-1, d)
+            if extra_arr.ndim == 2 and extra_arr.shape[1] == d and len(extra_arr) > 0:
+                extra_arr = np.clip(extra_arr, 1e-6, 1.0 - 1e-6)
+                y_extra = self.evaluate(extra_arr)
+                pts_init = np.vstack([pts_init, extra_arr])
+                y_init = np.concatenate([y_init, y_extra])
 
         order = np.argsort(y_init)[::-1]
         starts = []
@@ -953,14 +1068,20 @@ class Surrogate(BaseSurrogate):
         comps = []
         eps = 1e-4
         for um, fm in modes:
-            hess = np.zeros((d, d), dtype=float)
-            g0 = np.asarray(self.gradient(um), dtype=float)
-            for j in range(d):
-                step = eps if um[j] + eps < 1.0 - 1e-7 else -eps
-                u_pert = um.copy()
-                u_pert[j] += step
-                gj = np.asarray(self.gradient(u_pert), dtype=float)
-                hess[:, j] = -(gj - g0) / step
+            # Vectorized central-difference Hessian using a single batched gradient call
+            eye_d = np.eye(d, dtype=float)
+            steps_pos = np.where(um + eps < 1.0 - 1e-7, eps, 1.0 - 1e-7 - um)
+            steps_neg = np.where(um - eps > 1e-7, eps, um - 1e-7)
+            steps_pos = np.maximum(steps_pos, 1e-7)
+            steps_neg = np.maximum(steps_neg, 1e-7)
+            u_plus = um[None, :] + eye_d * steps_pos[:, None]
+            u_minus = um[None, :] - eye_d * steps_neg[:, None]
+            u_batch = np.vstack([u_plus, u_minus])
+            g_batch = np.asarray(self.gradient(u_batch), dtype=float)
+            g_plus = g_batch[:d]
+            g_minus = g_batch[d:]
+            denom = (steps_pos + steps_neg)[None, :]
+            hess = -(g_plus.T - g_minus.T) / denom
             hess = 0.5 * (hess + hess.T)
             eigvals, eigvecs = np.linalg.eigh(hess)
             eigvals_pos = np.clip(eigvals, 4.0, 1e6)
@@ -968,7 +1089,7 @@ class Surrogate(BaseSurrogate):
             cov = 1.5 * ((eigvecs * (1.0 / eigvals_pos)) @ eigvecs.T)
             l_chol = np.linalg.cholesky(cov)
             logdet_cov = float(2.0 * np.sum(np.log(np.diag(l_chol))))
-            inv_cov = np.linalg.inv(cov)
+            inv_cov = cho_solve((l_chol, True), eye_d, check_finite=False)
             log_z_gauss = float(fm + 0.5 * (d * np.log(2.0 * np.pi) + logdet_cov))
             comps.append((um, l_chol, inv_cov, logdet_cov, log_z_gauss))
 
@@ -1226,6 +1347,26 @@ class Surrogate(BaseSurrogate):
                     sub_s = Surrogate(sub_b)
                     sub_s.alpha = alpha[rows_d]
                     total_log_int += sub_s._compute_log_evidence_exact_1d()
+            elif hasattr(self.basis, "eval_1d_upto_axis"):
+                # Per-axis exact 1D integration for MixedOrthonormalBasis
+                for d_s in singleton_dims:
+                    rows_d = dim_to_rows[d_s]
+                    degs_d = indices[rows_d, d_s]
+                    max_deg_d = int(np.max(degs_d))
+                    ab = self.basis.axis_bases[d_s]
+                    if isinstance(ab, (HaarBasis, WalshBasis)):
+                        sub_b = ab.__class__(dimension=1, multi_indices=degs_d[:, None])
+                        sub_s = Surrogate(sub_b)
+                        sub_s.alpha = alpha[rows_d]
+                        total_log_int += sub_s._compute_log_evidence_exact_1d()
+                    else:
+                        n_pts = max(int(n_quad_1d), 4 * max_deg_d + 8)
+                        nodes_std, weights_std = roots_legendre(n_pts)
+                        nodes = 0.5 * (nodes_std + 1.0)
+                        log_weights = np.log(0.5 * weights_std)
+                        vals_d, _ = self.basis.eval_1d_upto_axis(d_s, nodes, max_deg_d)
+                        f_vals = alpha[rows_d] @ vals_d[degs_d]
+                        total_log_int += float(logsumexp(f_vals + log_weights))
             else:
                 max_deg_s = int(np.max(indices[singleton_rows]))
                 n_pts = max(int(n_quad_1d), 4 * max_deg_s + 8)
@@ -1253,7 +1394,10 @@ class Surrogate(BaseSurrogate):
             d_k = len(comp_dims)
             comp_rows_arr = np.asarray(sorted(set(comp_rows)), dtype=int)
             sub_idx = indices[comp_rows_arr][:, comp_dims]
-            sub_b = self.basis.__class__(dimension=d_k, multi_indices=sub_idx)
+            sub_kwargs = {"dimension": d_k, "multi_indices": sub_idx}
+            if hasattr(self.basis, "family_names"):
+                sub_kwargs["families"] = [self.basis.family_names[int(d)] for d in comp_dims]
+            sub_b = self.basis.__class__(**sub_kwargs)
             sub_s = Surrogate(sub_b)
             coef_map = {
                 tuple(int(v) for v in sub_idx[i]): float(alpha[comp_rows_arr[i]])
@@ -1758,3 +1902,365 @@ class Surrogate(BaseSurrogate):
 
 
 BasisSurrogate = Surrogate
+
+
+def _eval_low_fidelity_batch(low_ll, prior, u_arr, vectorized=False):
+    """Evaluate low_fidelity_log_likelihood(prior.map_u_to_theta(u)) for 1D or 2D u."""
+    u_in = np.asarray(u_arr, dtype=float)
+    single = u_in.ndim == 1
+    u_2d = u_in[np.newaxis, :] if single else u_in
+    theta_2d = prior.map_u_to_theta(u_2d)
+    if vectorized and not single:
+        vals = np.asarray(low_ll(theta_2d), dtype=float).ravel()
+    else:
+        vals = np.array([float(low_ll(theta_2d[i])) for i in range(len(theta_2d))], dtype=float)
+    return float(vals[0]) if single else vals
+
+
+def _eval_low_fidelity_grad_fd(low_ll, prior, u_arr, vectorized=False, eps=1e-5):
+    """Central finite-difference gradient of L_low(T(u)) clamped inside (0, 1)^N."""
+    u_in = np.asarray(u_arr, dtype=float)
+    single = u_in.ndim == 1
+    u_2d = u_in[np.newaxis, :] if single else u_in
+    M, d = u_2d.shape
+    grad = np.empty((M, d), dtype=float)
+    for j in range(d):
+        up = u_2d.copy()
+        um = u_2d.copy()
+        up[:, j] = np.minimum(1.0 - 1e-9, u_2d[:, j] + eps)
+        um[:, j] = np.maximum(1e-9, u_2d[:, j] - eps)
+        step = np.maximum(up[:, j] - um[:, j], 1e-12)
+        yp = _eval_low_fidelity_batch(low_ll, prior, up, vectorized=vectorized)
+        ym = _eval_low_fidelity_batch(low_ll, prior, um, vectorized=vectorized)
+        grad[:, j] = (yp - ym) / step
+    return grad[0] if single else grad
+
+
+class _MultiFidelitySnapshot:
+    """
+    Picklable snapshot for multi-fidelity discrepancy surrogates:
+        L_tilde(u) = L_low(T(u)) + delta_tilde(u)
+    """
+
+    def __init__(
+        self,
+        base_snapshot,
+        base_alpha,
+        prior,
+        low_fidelity_log_likelihood,
+        low_fidelity_grad=None,
+        vectorized=False,
+    ):
+        self.base_snapshot = base_snapshot
+        self.base_alpha = None if base_alpha is None else np.asarray(base_alpha, dtype=float).copy()
+        self.prior = prior
+        self.low_fidelity_log_likelihood = low_fidelity_log_likelihood
+        self.low_fidelity_grad = low_fidelity_grad
+        self.vectorized = bool(vectorized)
+
+    def _get_eval_flow(self, single_thread=True):
+        if hasattr(self.base_snapshot, "_get_eval_flow"):
+            return self.base_snapshot._get_eval_flow(single_thread=single_thread)
+        return None
+
+    def _eval_delta(self, u_2d):
+        if self.base_alpha is None and hasattr(self.base_snapshot, "evaluate"):
+            return np.asarray(self.base_snapshot.evaluate(u_2d), dtype=float)
+        phi = self.base_snapshot.evaluate(u_2d)
+        return np.asarray(phi @ self.base_alpha, dtype=float)
+
+    def _grad_delta(self, u_2d):
+        if self.base_alpha is None and hasattr(self.base_snapshot, "gradient"):
+            return np.asarray(self.base_snapshot.gradient(u_2d), dtype=float)
+        if hasattr(self.base_snapshot, "contract_gradient"):
+            return np.asarray(self.base_snapshot.contract_gradient(u_2d, self.base_alpha), dtype=float)
+        g_phi = self.base_snapshot.gradient(u_2d)
+        return np.einsum("j,mjd->md", self.base_alpha, g_phi)
+
+    def evaluate(self, u, pool=None):
+        u_arr = np.asarray(u, dtype=float)
+        single = u_arr.ndim == 1
+        u_2d = u_arr[np.newaxis, :] if single else u_arr
+        y_low = _eval_low_fidelity_batch(
+            self.low_fidelity_log_likelihood, self.prior, u_2d, vectorized=self.vectorized
+        )
+        out = y_low + self._eval_delta(u_2d)
+        return float(out[0]) if single else out
+
+    def gradient(self, u, pool=None):
+        u_arr = np.asarray(u, dtype=float)
+        single = u_arr.ndim == 1
+        u_2d = u_arr[np.newaxis, :] if single else u_arr
+        if self.low_fidelity_grad is not None:
+            g_low = np.asarray(self.low_fidelity_grad(u_2d if not single else u_arr), dtype=float)
+            if single and g_low.ndim == 1:
+                g_low = g_low[np.newaxis, :]
+        else:
+            g_low = _eval_low_fidelity_grad_fd(
+                self.low_fidelity_log_likelihood,
+                self.prior,
+                u_2d,
+                vectorized=self.vectorized,
+            )
+        out = g_low + self._grad_delta(u_2d)
+        return out[0] if single else out
+
+
+class _MultiFidelitySurrogate(BaseSurrogate):
+    """
+    Composite multi-fidelity discrepancy surrogate wrapping any `BaseSurrogate`:
+        L_tilde(u) = L_low(T(u)) + delta_tilde(u),
+    where `base_surrogate` is fitted strictly to the smooth discrepancy
+        delta(u) = L_high(T(u)) - L_low(T(u)).
+    Exact target MH acceptance and evidence debiasing always evaluate L_high.
+    """
+
+    def __init__(
+        self,
+        base_surrogate,
+        prior,
+        low_fidelity_log_likelihood,
+        low_fidelity_grad=None,
+        vectorized=False,
+    ):
+        self.base_surrogate = base_surrogate
+        self.prior = prior
+        self.low_fidelity_log_likelihood = low_fidelity_log_likelihood
+        self.low_fidelity_grad = low_fidelity_grad
+        self.vectorized = bool(vectorized)
+        self.dimension = int(base_surrogate.dimension)
+        self.supports_basis_expansion = bool(
+            getattr(base_surrogate, "supports_basis_expansion", False)
+        )
+        # Composite L_low + delta_tilde is an unnormalized log-density surrogate
+        self.is_normalized_density = False
+        self._last_fit_u = None
+
+    def _record_fit_u(self, u_points):
+        arr = np.asarray(u_points, dtype=float)
+        if arr.ndim == 1:
+            arr = arr[:, np.newaxis]
+        if len(arr) > 0:
+            self._last_fit_u = arr.copy()
+
+    def _delta_targets(self, u_points, y_high):
+        y_low = _eval_low_fidelity_batch(
+            self.low_fidelity_log_likelihood,
+            self.prior,
+            u_points,
+            vectorized=self.vectorized,
+        )
+        return np.asarray(y_high, dtype=float).ravel() - np.asarray(y_low, dtype=float).ravel()
+
+    @property
+    def basis(self):
+        return getattr(self.base_surrogate, "basis", None)
+
+    @property
+    def alpha(self):
+        return self.base_surrogate.alpha
+
+    @alpha.setter
+    def alpha(self, value):
+        self.base_surrogate.alpha = value
+
+    @property
+    def J(self):
+        return int(self.base_surrogate.J)
+
+    def fit_initial(self, u_points, target_vals, pool=None, **kwargs):
+        self._record_fit_u(u_points)
+        delta = self._delta_targets(u_points, target_vals)
+        return self.base_surrogate.fit_initial(u_points, delta, pool=pool, **kwargs)
+
+    def fit_step(self, u_points, target_vals, weights=None, pool=None, **kwargs):
+        self._record_fit_u(u_points)
+        delta = self._delta_targets(u_points, target_vals)
+        return self.base_surrogate.fit_step(
+            u_points, delta, weights=weights, pool=pool, **kwargs
+        )
+
+    def fit_ridge(self, u_points, target_vals, **kwargs):
+        self._record_fit_u(u_points)
+        delta = self._delta_targets(u_points, target_vals)
+        return self.base_surrogate.fit_ridge(u_points, delta, **kwargs)
+
+    def fit_lasso(self, u_points, target_vals, **kwargs):
+        self._record_fit_u(u_points)
+        delta = self._delta_targets(u_points, target_vals)
+        return self.base_surrogate.fit_lasso(u_points, delta, **kwargs)
+
+    def update_basis(self, new_basis):
+        return self.base_surrogate.update_basis(new_basis)
+
+    def expand_basis(self):
+        return self.base_surrogate.expand_basis()
+
+    def expand_basis_adaptive(self, u_points, residuals, **kwargs):
+        return self.base_surrogate.expand_basis_adaptive(u_points, residuals, **kwargs)
+
+    def prune_basis(self, **kwargs):
+        return self.base_surrogate.prune_basis(**kwargs)
+
+    def get_snapshot(self):
+        if hasattr(self.base_surrogate, "fit_ridge") and self.basis is not None:
+            return _MultiFidelitySnapshot(
+                base_snapshot=self.basis,
+                base_alpha=self.alpha,
+                prior=self.prior,
+                low_fidelity_log_likelihood=self.low_fidelity_log_likelihood,
+                low_fidelity_grad=self.low_fidelity_grad,
+                vectorized=self.vectorized,
+            )
+        return _MultiFidelitySnapshot(
+            base_snapshot=self.base_surrogate.get_snapshot(),
+            base_alpha=None,
+            prior=self.prior,
+            low_fidelity_log_likelihood=self.low_fidelity_log_likelihood,
+            low_fidelity_grad=self.low_fidelity_grad,
+            vectorized=self.vectorized,
+        )
+
+    def evaluate(self, u, pool=None):
+        return self.get_snapshot().evaluate(u, pool=pool)
+
+    def gradient(self, u, pool=None):
+        return self.get_snapshot().gradient(u, pool=pool)
+
+    def compute_log_evidence(
+        self,
+        method="auto",
+        n_quad=None,
+        n_mc=16384,
+        return_err=False,
+        n_qmc_replicates=8,
+        qmc_seed=42,
+        **kwargs,
+    ):
+        """
+        Integrate exp(L_low(T(u)) + delta_tilde(u)) over [0, 1]^N strictly without
+        calling L_high:
+          - D <= 3: tensor Gauss-Legendre quadrature (log-space, error = 0.0)
+          - D >= 4: Owen-scrambled Sobol QMC with replicate SE propagation
+        """
+        d = self.dimension
+        if d <= 3:
+            nq = int(n_quad) if n_quad is not None else (24 if d == 1 else (16 if d == 2 else 12))
+            nodes_m1, weights_m1 = np.polynomial.legendre.leggauss(nq)
+            nodes = 0.5 * (nodes_m1 + 1.0)
+            weights = 0.5 * weights_m1
+            mesh = np.meshgrid(*([nodes] * d), indexing="ij")
+            pts = np.column_stack([m.ravel() for m in mesh])
+            w_mesh = np.meshgrid(*([weights] * d), indexing="ij")
+            w_prod = np.prod(np.column_stack([w.ravel() for w in w_mesh]), axis=1)
+            vals = np.asarray(self.evaluate(pts), dtype=float)
+            lz = float(logsumexp(vals + np.log(np.maximum(w_prod, 1e-300))))
+            return (lz, 0.0) if return_err else lz
+
+        from scipy.linalg import cho_solve
+        from scipy.stats import norm, qmc
+
+        n_rep = max(1, int(n_qmc_replicates))
+        n_per = max(64, int(n_mc) // n_rep)
+        m_pow = int(math.ceil(math.log2(max(n_per, 2))))
+        n_per = 1 << m_pow
+
+        # Build a defensive logit-normal IS envelope from fitted points when available
+        # so localized D >= 4 peaks integrate without exponential QMC miss rates.
+        is_params = None
+        fit_u = getattr(self, "_last_fit_u", None)
+        if fit_u is not None and len(fit_u) >= max(d + 2, 16):
+            fit_vals = np.asarray(self.evaluate(fit_u), dtype=float).ravel()
+            finite_mask = np.isfinite(fit_vals)
+            if int(np.sum(finite_mask)) >= max(d + 2, 16):
+                u_ok = fit_u[finite_mask]
+                v_ok = fit_vals[finite_mask]
+                if float(np.max(v_ok) - np.min(v_ok)) > 1.0:
+                    k_top = min(len(v_ok), max(2 * d + 4, len(v_ok) // 3))
+                    top_idx = np.argpartition(v_ok, -k_top)[-k_top:]
+                    u_top = np.clip(u_ok[top_idx], 1e-7, 1.0 - 1e-7)
+                    z_top = np.log(u_top) - np.log1p(-u_top)
+                    mu_z = np.mean(z_top, axis=0)
+                    cov_z = (
+                        1.44 * np.cov(z_top, rowvar=False) + 1e-2 * np.eye(d)
+                    )
+                    try:
+                        l_chol = np.linalg.cholesky(cov_z)
+                    except np.linalg.LinAlgError:
+                        jitter = 1e-4 * np.eye(d)
+                        l_chol = np.linalg.cholesky(
+                            0.5 * (cov_z + cov_z.T) + jitter
+                        )
+                    logdet_z = float(2.0 * np.sum(np.log(np.diag(l_chol))))
+                    is_params = (mu_z, l_chol, logdet_z)
+
+        if is_params is None:
+            reps = []
+            for r_idx in range(n_rep):
+                if d <= 21201:
+                    sobol = qmc.Sobol(
+                        d=d, scramble=True, seed=int(qmc_seed) + 1009 * r_idx
+                    )
+                    u_s = sobol.random(n_per)
+                else:
+                    u_s = np.random.default_rng(int(qmc_seed) + 1009 * r_idx).uniform(
+                        0.0, 1.0, size=(n_per, d)
+                    )
+                vals = np.asarray(self.evaluate(u_s), dtype=float)
+                reps.append(float(logsumexp(vals) - math.log(n_per)))
+            reps_arr = np.asarray(reps, dtype=float)
+            lz = float(logsumexp(reps_arr) - math.log(n_rep))
+            lz_err = (
+                float(np.std(reps_arr, ddof=1) / math.sqrt(n_rep))
+                if n_rep > 1
+                else 0.0
+            )
+            return (lz, lz_err) if return_err else lz
+
+        mu_z, l_chol, logdet_z = is_params
+        w_ln = 0.85
+        n_ln = max(1, int(round(w_ln * n_per)))
+        n_unif = n_per - n_ln
+        log_w_ln = math.log(float(n_ln) / float(n_per))
+        log_w_unif = math.log(float(max(n_unif, 1)) / float(n_per))
+        log_norm_c = -0.5 * (d * math.log(2.0 * math.pi) + logdet_z)
+
+        reps = []
+        for r_idx in range(n_rep):
+            rep_rng = np.random.default_rng(int(qmc_seed) + 1009 * r_idx)
+            if d <= 21201:
+                sob_all = qmc.Sobol(
+                    d=d, scramble=True, seed=int(qmc_seed) + 1009 * r_idx
+                ).random(n_per)
+                z_std = norm.ppf(np.clip(sob_all[:n_ln], 1e-7, 1.0 - 1e-7))
+                u_unif = sob_all[n_ln:]
+            else:
+                z_std = rep_rng.normal(size=(n_ln, d))
+                u_unif = rep_rng.uniform(0.0, 1.0, size=(n_unif, d))
+
+            z_ln = mu_z + z_std @ l_chol.T
+            u_ln = 1.0 / (1.0 + np.exp(-np.clip(z_ln, -30.0, 30.0)))
+            u_all = np.vstack([u_ln, u_unif]) if n_unif > 0 else u_ln
+
+            u_clip = np.clip(u_all, 1e-12, 1.0 - 1e-12)
+            z_all = np.log(u_clip) - np.log1p(-u_clip)
+            diff_z = z_all - mu_z
+            w_z = cho_solve((l_chol, True), diff_z.T, check_finite=False).T
+            quad_z = np.sum(diff_z * w_z, axis=1)
+            log_jac = np.sum(np.log(u_clip) + np.log1p(-u_clip), axis=1)
+            log_q_ln = log_norm_c - 0.5 * quad_z - log_jac
+
+            if n_unif > 0:
+                log_q_def = np.logaddexp(log_w_ln + log_q_ln, log_w_unif)
+            else:
+                log_q_def = log_q_ln
+
+            vals = np.asarray(self.evaluate(u_all), dtype=float)
+            reps.append(float(logsumexp(vals - log_q_def) - math.log(n_per)))
+
+        reps_arr = np.asarray(reps, dtype=float)
+        lz = float(logsumexp(reps_arr) - math.log(n_rep))
+        lz_err = (
+            float(np.std(reps_arr, ddof=1) / math.sqrt(n_rep)) if n_rep > 1 else 0.0
+        )
+        return (lz, lz_err) if return_err else lz

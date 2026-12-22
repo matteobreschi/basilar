@@ -1,3 +1,4 @@
+import math
 import numpy as np
 
 def closure(x):
@@ -286,15 +287,184 @@ def effective_sample_size(chains):
     return ess
 
 
+def _split_chains(chains):
+    """
+    Split MCMC chains (M, N, D) into two halves (2*M, N//2, D), dropping the
+    trailing odd sample if N is odd (Vehtari et al., 2021).
+    """
+    arr = np.asarray(chains, dtype=float)
+    if arr.ndim == 2:
+        arr = arr[..., np.newaxis]
+    elif arr.ndim != 3:
+        raise ValueError("chains must have shape (M, N) or (M, N, D).")
+    M, N, D = arr.shape
+    if N < 4:
+        return None
+    n_half = N // 2
+    first = arr[:, :n_half, :]
+    second = arr[:, n_half : 2 * n_half, :]
+    return np.concatenate([first, second], axis=0)
+
+
+def _rank_normalize_2d(split_2d):
+    """Apply pooled average ranks + Blom normal-scores transform (ndtri)."""
+    from scipy.special import ndtri
+    from scipy.stats import rankdata
+
+    m_s, n_s = split_2d.shape
+    S = m_s * n_s
+    r = rankdata(split_2d.ravel(), method="average")
+    z = ndtri((r - 0.375) / (S + 0.25))
+    return z.reshape(m_s, n_s)
+
+
+def _classic_r_hat_1d(chains_2d):
+    """Classic Gelman-Rubin R-hat on a 2D array (M_split, N_split)."""
+    m_s, n_s = chains_2d.shape
+    if m_s < 2 or n_s < 2:
+        return float("nan")
+    chain_means = np.mean(chains_2d, axis=1)
+    overall_mean = float(np.mean(chain_means))
+    chain_vars = np.var(chains_2d, axis=1, ddof=1)
+    W = float(np.mean(chain_vars))
+    if not np.isfinite(W) or W <= 1e-15:
+        if float(np.var(chain_means)) <= 1e-15:
+            return 1.0
+        return float("inf")
+    B = (n_s / float(m_s - 1)) * float(np.sum((chain_means - overall_mean) ** 2))
+    var_plus = ((n_s - 1.0) / n_s) * W + (1.0 / n_s) * B
+    return float(np.sqrt(max(var_plus / W, 1.0)))
+
+
+def _split_chain_ess_1d(split_2d):
+    """
+    Vehtari et al. (2021) multi-chain split-chain ESS using FFT autocovariance,
+    pooled variance var^+, and Geyer's initial positive/monotone sequence.
+    """
+    m_s, n_s = split_2d.shape
+    S = float(m_s * n_s)
+    if m_s < 2 or n_s < 4:
+        return float(max(1.0, S))
+
+    chain_means = np.mean(split_2d, axis=1)
+    chain_vars = np.var(split_2d, axis=1, ddof=1)
+    W = float(np.mean(chain_vars))
+    if not np.isfinite(W) or W <= 1e-15:
+        if float(np.var(chain_means)) <= 1e-15:
+            return S
+        return 1.0
+
+    B = (n_s / float(m_s - 1)) * float(np.sum((chain_means - float(np.mean(chain_means))) ** 2))
+    var_plus = ((n_s - 1.0) / n_s) * W + (1.0 / n_s) * B
+    if not np.isfinite(var_plus) or var_plus <= 1e-15:
+        return S
+
+    # Mean autocovariance at each lag via FFT (biased by 1/n_s, matching Vehtari 2021)
+    acov_mean = np.zeros(n_s, dtype=float)
+    n_fft = 1 << int(np.ceil(np.log2(2 * n_s)))
+    for m in range(m_s):
+        x = split_2d[m] - chain_means[m]
+        f = np.fft.rfft(x, n=n_fft)
+        ac = np.fft.irfft(f * np.conjugate(f), n=n_fft)[:n_s]
+        acov_mean += ac / float(n_s)
+    acov_mean /= float(m_s)
+
+    rho_hat = 1.0 - (W - acov_mean) / var_plus
+    rho_hat[0] = 1.0
+
+    # Geyer's initial positive sequence + monotone sequence on pairs (2k, 2k+1)
+    max_pairs = (n_s - 1) // 2
+    if max_pairs <= 0:
+        return float(np.clip(S, 1.0, S))
+
+    pair_sums = []
+    prev_pair = np.inf
+    for k in range(max_pairs):
+        p_sum = float(rho_hat[2 * k] + rho_hat[2 * k + 1])
+        if p_sum <= 0.0:
+            break
+        p_sum = min(p_sum, prev_pair)
+        prev_pair = p_sum
+        pair_sums.append(p_sum)
+
+    if not pair_sums:
+        tau = 1.0
+    else:
+        tau = -1.0 + 2.0 * float(sum(pair_sums))
+    tau = max(tau, 1.0 / math.log10(max(S, 10.0)))
+    ess = S / tau
+    return float(np.clip(ess, 1.0, S * math.log10(max(S, 10.0))))
+
+
+def split_r_hat(chains):
+    """
+    Rank-normalized Split-R-hat diagnostic (Vehtari et al., 2021).
+    Returns max(bulk_split_r_hat, folded_split_r_hat) per coordinate, working
+    even for a single chain (M == 1) when N >= 4.
+    """
+    split = _split_chains(chains)
+    arr = np.asarray(chains, dtype=float)
+    D = 1 if arr.ndim == 2 else arr.shape[2]
+    if split is None:
+        return float("nan") if D == 1 else np.full(D, np.nan, dtype=float)
+
+    out = np.empty(D, dtype=float)
+    for d in range(D):
+        x_s = split[:, :, d]
+        z_bulk = _rank_normalize_2d(x_s)
+        r_bulk = _classic_r_hat_1d(z_bulk)
+        folded = np.abs(x_s - float(np.median(x_s)))
+        z_fold = _rank_normalize_2d(folded)
+        r_fold = _classic_r_hat_1d(z_fold)
+        out[d] = max(r_bulk, r_fold)
+    return float(out[0]) if D == 1 else out
+
+
+def bulk_ess(chains):
+    """Rank-normalized Bulk Effective Sample Size (Vehtari et al., 2021)."""
+    split = _split_chains(chains)
+    arr = np.asarray(chains, dtype=float)
+    D = 1 if arr.ndim == 2 else arr.shape[2]
+    if split is None:
+        return float("nan") if D == 1 else np.full(D, np.nan, dtype=float)
+
+    out = np.empty(D, dtype=float)
+    for d in range(D):
+        z_bulk = _rank_normalize_2d(split[:, :, d])
+        out[d] = _split_chain_ess_1d(z_bulk)
+    return float(out[0]) if D == 1 else out
+
+
+def tail_ess(chains):
+    """Tail Effective Sample Size min(ESS(q05), ESS(q95)) (Vehtari et al., 2021)."""
+    split = _split_chains(chains)
+    arr = np.asarray(chains, dtype=float)
+    D = 1 if arr.ndim == 2 else arr.shape[2]
+    if split is None:
+        return float("nan") if D == 1 else np.full(D, np.nan, dtype=float)
+
+    out = np.empty(D, dtype=float)
+    for d in range(D):
+        x_s = split[:, :, d]
+        q05 = float(np.quantile(x_s, 0.05))
+        q95 = float(np.quantile(x_s, 0.95))
+        ind_lo = (x_s <= q05).astype(float)
+        ind_hi = (x_s <= q95).astype(float)
+        out[d] = min(_split_chain_ess_1d(ind_lo), _split_chain_ess_1d(ind_hi))
+    return float(out[0]) if D == 1 else out
+
+
 def mcmc_diagnostics(chains):
     """
-    Compute comprehensive MCMC diagnostics (R-hat, mean IACT, overall ESS) for chains.
+    Compute comprehensive MCMC diagnostics (R-hat, rank-normalized Split-R-hat,
+    mean IACT, overall ESS, Bulk-ESS, and Tail-ESS) for chains.
 
     Parameters:
         chains (array-like): MCMC samples of shape (M, N, D) or (M, N).
 
     Returns:
-        dict: Dictionary containing 'r_hat', 'iact', and 'ess'.
+        dict: Dictionary containing 'r_hat', 'iact', 'ess', 'r_hat_split',
+              'ess_bulk', and 'ess_tail'.
     """
     chains = np.asarray(chains, dtype=float)
     if chains.ndim == 2:
@@ -311,18 +481,27 @@ def mcmc_diagnostics(chains):
         iact[d] = np.mean([integrated_autocorrelation_time(chains[m, :, d]) for m in range(M)])
 
     ess = (M * N) / iact
+    r_split = split_r_hat(chains)
+    e_bulk = bulk_ess(chains)
+    e_tail = tail_ess(chains)
 
     if D == 1:
         return {
             "r_hat": float(r_hat) if M > 1 else np.nan,
             "iact": float(iact[0]),
-            "ess": float(ess[0])
+            "ess": float(ess[0]),
+            "r_hat_split": float(r_split),
+            "ess_bulk": float(e_bulk),
+            "ess_tail": float(e_tail),
         }
 
     return {
         "r_hat": r_hat,
         "iact": iact,
-        "ess": ess
+        "ess": ess,
+        "r_hat_split": r_split,
+        "ess_bulk": e_bulk,
+        "ess_tail": e_tail,
     }
 
 

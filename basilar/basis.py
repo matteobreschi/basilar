@@ -510,6 +510,14 @@ class OrthonormalBasis:
             grads[deg] = g
         return vals, grads
 
+    def _eval_1d_upto_active(self, u_act, max_d):
+        """
+        Evaluate 1D basis values and derivatives for active dimensions.
+        Returns (vals_act, grads_act) each of shape (n_act, max_d + 1, M).
+        """
+        vals_act, grads_act = self.eval_1d_upto(u_act, max_d)
+        return np.transpose(vals_act, (2, 0, 1)), np.transpose(grads_act, (2, 0, 1))
+
     def get_gram_matrix(self):
         r"""
         Return the Gram matrix G_ij = \int \Phi_i(u) \Phi_j(u) du.
@@ -633,8 +641,7 @@ class OrthonormalBasis:
             if n_act > 0:
                 u_act = u[:, self._active_dims]  # (M, n_act)
                 max_d = self._global_max_deg
-                vals_act, _ = self.eval_1d_upto(u_act, max_d)
-                vals_act = np.transpose(vals_act, (2, 0, 1))
+                vals_act, _ = self._eval_1d_upto_active(u_act, max_d)
 
                 if len(self._uni_rows) > 0:
                     Phi[:, self._uni_rows] = vals_act[
@@ -648,15 +655,12 @@ class OrthonormalBasis:
                     Phi[:, rows_s] = prod.T
         else:
             max_deg = int(np.max(self.multi_indices))
-
-            vals_1d = [[] for _ in range(N)]
+            vals_arr = np.empty((N, max_deg + 1, M), dtype=float)
             for d in range(N):
-                for deg in range(max_deg + 1):
-                    val, _ = self.eval_1d(u[:, d], deg)
-                    vals_1d[d].append(val)
+                v_d, _ = self.eval_1d_upto(u[:, d], max_deg)
+                vals_arr[d] = v_d
 
             J = len(self.multi_indices)
-            vals_arr = np.array(vals_1d)
             indices = np.array(self.multi_indices)
 
             prod = np.ones((J, M), dtype=float)
@@ -701,9 +705,7 @@ class OrthonormalBasis:
             if n_act > 0:
                 u_act = u[:, self._active_dims]  # (M, n_act)
                 max_d = self._global_max_deg
-                vals_act, grads_act = self.eval_1d_upto(u_act, max_d)
-                vals_act = np.transpose(vals_act, (2, 0, 1))
-                grads_act = np.transpose(grads_act, (2, 0, 1))
+                vals_act, grads_act = self._eval_1d_upto_active(u_act, max_d)
 
                 if len(self._uni_rows) > 0:
                     c_uni = (
@@ -789,14 +791,13 @@ class OrthonormalBasis:
             else:
                 max_deg = int(np.max(self.multi_indices))
 
-                # Precompute 1D values and derivatives
+                # Precompute 1D values and derivatives in a single pass per axis
                 vals_arr = np.empty((N, max_deg + 1, M), dtype=float)
                 grads_arr = np.empty((N, max_deg + 1, M), dtype=float)
                 for d in range(N):
-                    for deg in range(max_deg + 1):
-                        val, grad = self.eval_1d(u[:, d], deg)
-                        vals_arr[d, deg] = val
-                        grads_arr[d, deg] = grad
+                    v_d, g_d = self.eval_1d_upto(u[:, d], max_deg)
+                    vals_arr[d] = v_d
+                    grads_arr[d] = g_d
 
                 # Compute multivariate basis gradients in O(N * J * M) via prefix/suffix products
                 J = len(self.multi_indices)
@@ -1112,6 +1113,14 @@ class BSplineLinearBasis(OrthonormalBasis):
 
         return val, grad
 
+    def _eval_1d_upto_active(self, u_act, max_d):
+        """
+        Evaluate 1D basis values and derivatives for active dimensions.
+        Returns (vals_act, grads_act) each of shape (n_act, max_d + 1, M).
+        """
+        vals_act, grads_act = self.eval_1d_upto(u_act, max_d)
+        return np.transpose(vals_act, (2, 0, 1)), np.transpose(grads_act, (2, 0, 1))
+
     def get_gram_matrix(self):
         """
         Compute the exact multi-dimensional Gram matrix G for B-spline linear basis.
@@ -1271,6 +1280,14 @@ class SimplexLinearBasis(OrthonormalBasis):
             return GradPhi[0]
         return GradPhi
         
+    def _eval_1d_upto_active(self, u_act, max_d):
+        """
+        Evaluate 1D basis values and derivatives for active dimensions.
+        Returns (vals_act, grads_act) each of shape (n_act, max_d + 1, M).
+        """
+        vals_act, grads_act = self.eval_1d_upto(u_act, max_d)
+        return np.transpose(vals_act, (2, 0, 1)), np.transpose(grads_act, (2, 0, 1))
+
     def get_gram_matrix(self):
         """
         Compute the exact multi-dimensional Gram matrix G.
@@ -1344,4 +1361,191 @@ class SimplexLinearBasis(OrthonormalBasis):
                             val = base_val * 1.0
                             
                         T_nd[idx_i, idx_j, idx_k] += val
+        return T_nd
+
+
+class MixedOrthonormalBasis(OrthonormalBasis):
+    """
+    Multivariate product basis allowing a distinct 1D orthonormal family per axis
+    (e.g., FourierBasis on periodic coordinates and LegendreBasis on reflective ones).
+
+    Because every constituent 1D family is orthonormal on L^2([0, 1]) with
+    phi_0 === 1 and phi_0' === 0, the resulting product basis remains strictly
+    orthonormal (G = I_J) and reuses sparse O(M * nnz(I)) gradient contraction.
+    """
+
+    _FAMILY_MAP = {
+        "fourier": FourierBasis,
+        "legendre": LegendreBasis,
+        "haar": HaarBasis,
+        "walsh": WalshBasis,
+    }
+
+    def __init__(
+        self,
+        dimension,
+        families,
+        max_degree=None,
+        index_type="total_degree",
+        q_norm=0.5,
+        anisotropy_weights=None,
+        max_interaction=None,
+        max_terms=None,
+        multi_indices=None,
+    ):
+        dim = int(dimension)
+        if len(families) != dim:
+            raise ValueError(
+                f"Length of families ({len(families)}) must match dimension ({dim})."
+            )
+        super().__init__(
+            dimension=dim,
+            max_degree=max_degree,
+            index_type=index_type,
+            q_norm=q_norm,
+            anisotropy_weights=anisotropy_weights,
+            max_interaction=max_interaction,
+            max_terms=max_terms,
+            multi_indices=multi_indices,
+        )
+        self.axis_bases = []
+        self.family_names = []
+        for f in families:
+            if isinstance(f, OrthonormalBasis):
+                cls = f.__class__
+                name = cls.__name__.replace("Basis", "").lower()
+            elif isinstance(f, type) and issubclass(f, OrthonormalBasis):
+                cls = f
+                name = cls.__name__.replace("Basis", "").lower()
+            elif isinstance(f, str):
+                key = f.strip().lower()
+                if key not in self._FAMILY_MAP:
+                    raise ValueError(
+                        f"Unknown 1D basis family '{f}'. Choose from {tuple(self._FAMILY_MAP)}."
+                    )
+                cls = self._FAMILY_MAP[key]
+                name = key
+            else:
+                raise TypeError(
+                    f"Unsupported basis family spec {f!r}; expected name, class, or OrthonormalBasis."
+                )
+            self.axis_bases.append(cls(dimension=1, max_degree=self.max_degree))
+            self.family_names.append(name)
+
+    @classmethod
+    def from_boundaries(
+        cls,
+        dimension,
+        max_degree,
+        boundaries,
+        **kwargs,
+    ):
+        """
+        Construct a MixedOrthonormalBasis assigning FourierBasis to periodic axes
+        and LegendreBasis to reflective axes.
+        """
+        from .proposal import _parse_periodic_mask
+
+        mask = _parse_periodic_mask(int(dimension), boundaries)
+        families = ["fourier" if bool(m) else "legendre" for m in mask]
+        return cls(
+            dimension=dimension,
+            families=families,
+            max_degree=max_degree,
+            **kwargs,
+        )
+
+    def _sync_axis_degrees(self, req_deg):
+        req_deg = int(req_deg)
+        for i, ab in enumerate(self.axis_bases):
+            if ab.max_degree < req_deg:
+                self.axis_bases[i] = ab.__class__(dimension=1, max_degree=req_deg)
+
+    def eval_1d_axis(self, axis, x, degree):
+        return self.axis_bases[int(axis)].eval_1d(x, degree)
+
+    def eval_1d_upto_axis(self, axis, x, max_deg):
+        return self.axis_bases[int(axis)].eval_1d_upto(x, max_deg)
+
+    def eval_1d(self, x, degree):
+        return self.eval_1d_axis(0, x, degree)
+
+    def _eval_1d_upto_active(self, u_act, max_d):
+        M, n_act = u_act.shape
+        vals_act = np.empty((n_act, max_d + 1, M), dtype=float)
+        grads_act = np.empty((n_act, max_d + 1, M), dtype=float)
+        for pos, dim_idx in enumerate(self._active_dims):
+            v_d, g_d = self.eval_1d_upto_axis(int(dim_idx), u_act[:, pos], max_d)
+            vals_act[pos] = v_d
+            grads_act[pos] = g_d
+        return vals_act, grads_act
+
+    def gradient(self, u, pool=None):
+        """Evaluate exact per-axis partial derivatives for mixed families."""
+        u = np.asarray(u, dtype=float)
+        single_point = u.ndim == 1
+        if single_point:
+            u = u[np.newaxis, :]
+        M, N = u.shape
+        if N != self.dimension:
+            raise ValueError(
+                f"Input dimension {N} must match basis dimension {self.dimension}."
+            )
+        max_deg = int(np.max(self.multi_indices))
+        vals_arr = np.empty((N, max_deg + 1, M), dtype=float)
+        grads_arr = np.empty((N, max_deg + 1, M), dtype=float)
+        for d in range(N):
+            v_d, g_d = self.eval_1d_upto_axis(d, u[:, d], max_deg)
+            vals_arr[d] = v_d
+            grads_arr[d] = g_d
+
+        J = len(self.multi_indices)
+        GradPhi = np.empty((M, J, N), dtype=float)
+        indices = np.asarray(self.multi_indices, dtype=int)
+
+        prefix = np.ones((N, J, M), dtype=float)
+        for j in range(1, N):
+            prefix[j] = prefix[j - 1] * vals_arr[j - 1, indices[:, j - 1], :]
+
+        suffix = np.ones((J, M), dtype=float)
+        for j in range(N - 1, -1, -1):
+            GradPhi[:, :, j] = (
+                prefix[j] * grads_arr[j, indices[:, j], :] * suffix
+            ).T
+            if j > 0:
+                suffix = suffix * vals_arr[j, indices[:, j], :]
+
+        return GradPhi[0] if single_point else GradPhi
+
+    def compute_interaction_tensor(self):
+        """
+        Compute exact 3D interaction tensor T_IJK = int Phi_I Phi_J Phi_K du
+        using each axis's exact 1D quadrature rule.
+        """
+        p = self.max_degree
+        self._sync_axis_degrees(p)
+        t_1d_axes = []
+        for d in range(self.dimension):
+            ab = self.axis_bases[d]
+            nodes, weights = ab._get_exact_1d_quadrature()
+            phi_vals, _ = ab.eval_1d_upto(nodes, p)
+            t_d = np.einsum("n,an,bn,cn->abc", weights, phi_vals, phi_vals, phi_vals)
+            t_d[np.abs(t_d) < 1e-12] = 0.0
+            t_1d_axes.append(t_d)
+
+        J = len(self.multi_indices)
+        idx = np.asarray(self.multi_indices, dtype=int)
+        T_nd = np.zeros((J, J, J), dtype=float)
+        for I in range(J):
+            idx_I = idx[I]
+            for J_idx in range(J):
+                idx_J = idx[J_idx]
+                for K in range(J):
+                    idx_K = idx[K]
+                    val = 1.0
+                    for d in range(self.dimension):
+                        val *= t_1d_axes[d][idx_I[d], idx_J[d], idx_K[d]]
+                        if val == 0.0:
+                            break
+                    T_nd[I, J_idx, K] = val
         return T_nd

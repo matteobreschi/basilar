@@ -10,10 +10,16 @@ import logging
 import pickle
 from datetime import datetime, timezone
 from contextlib import contextmanager, nullcontext
-from .surrogate import BaseSurrogate, Surrogate
+from .surrogate import BaseSurrogate, Surrogate, _MultiFidelitySurrogate
 from .basis import FourierBasis, LegendreBasis, HaarBasis, WalshBasis
 from .priors import Prior
-from .proposal import Proposal, reflect_boundaries
+from .proposal import (
+    DualAveragingAdapter,
+    Proposal,
+    _mh_accept_prob,
+    _mh_accept_prob_batch,
+    reflect_boundaries,
+)
 
 from .parallel import (
     MPICommPool,
@@ -24,21 +30,6 @@ from .parallel import (
     pool_map,
     resolve_pool_size,
 )
-
-
-def _target_evaluator_worker(args):
-    """
-    Worker function for parallel target evaluation.
-
-    Parameters:
-        args (tuple): (log_likelihood, prior, u)
-
-    Returns:
-        float: Mapped log-likelihood value.
-    """
-    log_likelihood, prior, u = args
-    theta = prior.map_u_to_theta(u)
-    return log_likelihood(theta)
 
 
 def _target_batch_chunk_worker(args):
@@ -81,40 +72,27 @@ def _mcmc_adaptation_chunk_worker(args):
     )
     results = []
     for spec in chain_specs:
-        if len(spec) == 14:
-            (
-                chain_id,
-                num_steps,
-                burn_in,
-                thinning,
-                initial_state,
-                method,
-                proposal_std,
-                hmc_steps,
-                step_size,
-                mass_diag,
-                tune,
-                seed,
-                initial_target_value,
-                beta,
-            ) = spec
-        else:
-            (
-                chain_id,
-                num_steps,
-                burn_in,
-                thinning,
-                initial_state,
-                method,
-                proposal_std,
-                hmc_steps,
-                step_size,
-                mass_diag,
-                tune,
-                seed,
-                initial_target_value,
-            ) = spec
-            beta = 1.0
+        (
+            chain_id,
+            num_steps,
+            burn_in,
+            thinning,
+            initial_state,
+            method,
+            proposal_std,
+            hmc_steps,
+            step_size,
+            mass_diag,
+            tune,
+            seed,
+            initial_target_value,
+            beta,
+        ) = spec[:14]
+        jitter_steps = bool(spec[14]) if len(spec) >= 15 else False
+        max_tree_depth = (
+            int(spec[15]) if len(spec) >= 16 and spec[15] is not None else 6
+        )
+        inv_mass_matrix = spec[16] if len(spec) >= 17 else None
         results.append(
             _mcmc_chain_worker(
                 (
@@ -136,8 +114,274 @@ def _mcmc_adaptation_chunk_worker(args):
                     seed,
                     initial_target_value,
                     beta,
+                    jitter_steps,
+                    max_tree_depth,
+                    inv_mass_matrix,
                 )
             )
+        )
+    return results
+
+
+def _mcmc_single_step_cont_chunk_worker(args):
+    """
+    Chunked single-step worker for parallel production DE-MC local steps.
+    Returns `(u_next, y_next, accepted_flag, accept_prob, used_local_step)` per
+    chain so warmup Dual Averaging uses exact continuous acceptance probabilities
+    without altering `_mcmc_chain_worker`'s 3-tuple return contract.
+    """
+    prior_arg, basis_arg, alpha_arg, log_likelihood_arg, chain_specs = args
+    prior = prior_arg if prior_arg is not None else _WORKER_STATE["prior"]
+    if basis_arg is not None:
+        basis = basis_arg
+        alpha = alpha_arg
+    elif alpha_arg is None and _WORKER_STATE.get("surrogate_snapshot") is not None:
+        basis = _WORKER_STATE["surrogate_snapshot"]
+        alpha = None
+    else:
+        basis = _WORKER_STATE["basis"]
+        alpha = alpha_arg if alpha_arg is not None else _WORKER_STATE["alpha"]
+    log_likelihood = (
+        log_likelihood_arg
+        if log_likelihood_arg is not None
+        else _WORKER_STATE["log_likelihood"]
+    )
+    if hasattr(basis, "_get_eval_flow"):
+        basis._get_eval_flow(single_thread=True)
+
+    if alpha is None and hasattr(basis, "gradient"):
+
+        def _raw_surrogate_grad(u):
+            return basis.gradient(u)
+
+    elif hasattr(basis, "contract_gradient"):
+
+        def _raw_surrogate_grad(u):
+            return basis.contract_gradient(u, alpha)
+
+    else:
+
+        def _raw_surrogate_grad(u):
+            grad_phi = basis.gradient(u)
+            return np.dot(alpha, grad_phi)
+
+    def _raw_surrogate_val_and_grad(u):
+        if alpha is None and hasattr(basis, "evaluate") and hasattr(basis, "gradient"):
+            return float(basis.evaluate(u)), basis.gradient(u)
+        if hasattr(basis, "evaluate") and hasattr(basis, "contract_gradient"):
+            return float(np.dot(basis.evaluate(u), alpha)), basis.contract_gradient(
+                u, alpha
+            )
+        val_phi = basis.evaluate(u)
+        grad_phi = basis.gradient(u)
+        return float(np.dot(alpha, val_phi)), np.dot(alpha, grad_phi)
+
+    boundaries = getattr(prior, "boundaries", None)
+    results = []
+    for spec in chain_specs:
+        (
+            _chain_id,
+            _num_steps,
+            _burn_in,
+            _thinning,
+            initial_state,
+            method,
+            proposal_std,
+            hmc_steps,
+            step_size,
+            mass_diag,
+            _tune,
+            seed,
+            initial_target_value,
+            beta,
+        ) = spec[:14]
+        jitter_steps = bool(spec[14]) if len(spec) >= 15 else False
+        max_tree_depth = (
+            int(spec[15]) if len(spec) >= 16 and spec[15] is not None else 6
+        )
+        inv_mass_matrix = spec[16] if len(spec) >= 17 else None
+        beta = float(beta)
+        rng = (
+            np.random.default_rng(seed) if seed is not None else np.random.default_rng()
+        )
+        dim = len(mass_diag)
+        u_curr = initial_state.copy()
+        if initial_target_value is not None:
+            y_curr = initial_target_value
+        else:
+            y_curr = log_likelihood(prior.map_u_to_theta(u_curr))
+
+        surrogate_grad = (
+            (lambda u: beta * _raw_surrogate_grad(u))
+            if beta != 1.0
+            else _raw_surrogate_grad
+        )
+        method_lower = method.lower()
+        step_mode = method_lower
+        if method_lower == "hybrid_flow":
+            step_mode = "imh" if float(rng.uniform(0.0, 1.0)) < 0.20 else "neutra_hmc"
+
+        inner_acc_prob = None
+        if step_mode == "hmc":
+            if inv_mass_matrix is not None:
+                u_prop, K_curr, K_prop = Proposal.propose_hmc_dense(
+                    u_curr,
+                    surrogate_grad,
+                    dim,
+                    inv_mass_matrix,
+                    hmc_steps,
+                    step_size,
+                    boundaries=boundaries,
+                    rng=rng,
+                    jitter_steps=jitter_steps,
+                )
+            else:
+                u_prop, K_curr, K_prop = Proposal.propose_hmc(
+                    u_curr,
+                    surrogate_grad,
+                    dim,
+                    mass_diag,
+                    hmc_steps,
+                    step_size,
+                    boundaries=boundaries,
+                    rng=rng,
+                    jitter_steps=jitter_steps,
+                )
+            if not math.isfinite(K_prop):
+                y_prop = y_curr
+                log_alpha_mh = -np.inf
+            else:
+                y_prop = log_likelihood(prior.map_u_to_theta(u_prop))
+                log_alpha_mh = beta * (y_prop - y_curr) - (K_prop - K_curr)
+        elif step_mode == "surrogate_nuts":
+            (
+                u_prop,
+                surr_curr,
+                surr_prop,
+                mean_tree_acc,
+                _t_depth,
+                _n_leap,
+                _div,
+            ) = Proposal.propose_surrogate_nuts(
+                u_curr,
+                _raw_surrogate_val_and_grad,
+                dim,
+                mass_diag,
+                step_size,
+                max_tree_depth=max_tree_depth,
+                boundaries=boundaries,
+                beta=beta,
+                rng=rng,
+                inv_mass_matrix=inv_mass_matrix,
+            )
+            inner_acc_prob = float(mean_tree_acc)
+            if np.array_equal(u_prop, u_curr):
+                y_prop = y_curr
+                log_alpha_mh = 0.0
+            else:
+                y_prop = log_likelihood(prior.map_u_to_theta(u_prop))
+                log_alpha_mh = beta * ((y_prop - surr_prop) - (y_curr - surr_curr))
+        elif step_mode == "neutra_nuts":
+            (
+                u_prop,
+                lq_curr,
+                lq_prop,
+                lres_curr,
+                lres_prop,
+                mean_tree_acc,
+                _t_depth,
+                _n_leap,
+                _div,
+            ) = Proposal.propose_neutra_nuts(
+                u_curr,
+                basis,
+                dim,
+                mass_diag,
+                step_size,
+                max_tree_depth=max_tree_depth,
+                rng=rng,
+                inv_mass_matrix=inv_mass_matrix,
+            )
+            inner_acc_prob = float(mean_tree_acc)
+            if np.array_equal(u_prop, u_curr):
+                y_prop = y_curr
+                log_alpha_mh = 0.0
+            else:
+                y_prop = log_likelihood(prior.map_u_to_theta(u_prop))
+                log_alpha_mh = (beta * y_prop - lq_prop - lres_prop) - (
+                    beta * y_curr - lq_curr - lres_curr
+                )
+        elif step_mode == "mala":
+            u_prop, log_q_prop_curr, log_q_curr_prop = Proposal.propose_mala(
+                u_curr,
+                surrogate_grad,
+                dim,
+                proposal_std,
+                boundaries=boundaries,
+                rng=rng,
+            )
+            if np.isneginf(log_q_curr_prop):
+                y_prop = y_curr
+                log_alpha_mh = -np.inf
+            else:
+                y_prop = log_likelihood(prior.map_u_to_theta(u_prop))
+                log_alpha_mh = (
+                    beta * (y_prop - y_curr) + log_q_curr_prop - log_q_prop_curr
+                )
+        elif step_mode == "imh":
+            u_prop, lq_curr, lq_prop = Proposal.propose_imh(u_curr, basis, rng=rng)
+            y_prop = log_likelihood(prior.map_u_to_theta(u_prop))
+            log_alpha_mh = beta * (y_prop - y_curr) - (lq_prop - lq_curr)
+        elif step_mode == "neutra_hmc":
+            eff_hmc_steps = int(hmc_steps)
+            if jitter_steps and eff_hmc_steps > 1:
+                low = max(1, int(math.ceil(0.5 * eff_hmc_steps)))
+                eff_hmc_steps = int(rng.integers(low, eff_hmc_steps + 1))
+            (
+                u_prop,
+                lq_curr,
+                lq_prop,
+                lp_base_curr,
+                lp_base_prop,
+                K_curr,
+                K_prop,
+                valid,
+            ) = Proposal.propose_neutra_hmc(
+                u_curr,
+                basis,
+                dim,
+                mass_diag,
+                eff_hmc_steps,
+                step_size,
+                rng=rng,
+            )
+            if not valid:
+                y_prop = y_curr
+                log_alpha_mh = -np.inf
+            else:
+                y_prop = log_likelihood(prior.map_u_to_theta(u_prop))
+                log_alpha_mh = (
+                    beta * (y_prop - y_curr)
+                    - (lq_prop - lq_curr)
+                    + (lp_base_prop - lp_base_curr)
+                    - (K_prop - K_curr)
+                )
+        else:
+            raise ValueError(f"Unknown sampling method: {method}")
+
+        acc_prob = (
+            inner_acc_prob
+            if inner_acc_prob is not None
+            else _mh_accept_prob(log_alpha_mh)
+        )
+        accepted = False
+        if np.log(rng.uniform(0.0, 1.0)) < log_alpha_mh:
+            u_curr = u_prop
+            y_curr = y_prop
+            accepted = True
+
+        results.append(
+            (u_curr, y_curr, 1.0 if accepted else 0.0, acc_prob, step_mode != "imh")
         )
     return results
 
@@ -153,6 +397,9 @@ def _mcmc_chain_worker(args):
     """
     initial_target_value = None
     beta = 1.0
+    jitter_steps = False
+    max_tree_depth = 6
+    inv_mass_matrix = None
     if len(args) >= 18:
         (
             prior,
@@ -175,6 +422,12 @@ def _mcmc_chain_worker(args):
             beta,
         ) = args[:18]
         beta = float(beta)
+        if len(args) >= 19:
+            jitter_steps = bool(args[18])
+        if len(args) >= 20 and args[19] is not None:
+            max_tree_depth = int(args[19])
+        if len(args) >= 21:
+            inv_mass_matrix = args[20]
     elif len(args) == 17:
         (
             prior,
@@ -251,16 +504,29 @@ def _mcmc_chain_worker(args):
         def _raw_surrogate_grad(u):
             return basis.gradient(u)
 
+        def _raw_surrogate_val_and_grad(u):
+            return float(basis.evaluate(u)), basis.gradient(u)
+
     elif hasattr(basis, "contract_gradient"):
 
         def _raw_surrogate_grad(u):
             return basis.contract_gradient(u, alpha)
+
+        def _raw_surrogate_val_and_grad(u):
+            return float(np.dot(basis.evaluate(u), alpha)), basis.contract_gradient(
+                u, alpha
+            )
 
     else:
 
         def _raw_surrogate_grad(u):
             grad_phi = basis.gradient(u)
             return np.dot(alpha, grad_phi)
+
+        def _raw_surrogate_val_and_grad(u):
+            return float(np.dot(basis.evaluate(u), alpha)), np.dot(
+                alpha, basis.gradient(u)
+            )
 
     if beta != 1.0:
 
@@ -271,7 +537,12 @@ def _mcmc_chain_worker(args):
         surrogate_grad = _raw_surrogate_grad
 
     method_lower = method.lower()
-    target_accept = 0.50 if method_lower == "mala" else 0.65
+    if method_lower in ("surrogate_nuts", "neutra_nuts"):
+        target_accept = 0.80
+    elif method_lower == "mala":
+        target_accept = 0.50
+    else:
+        target_accept = 0.65
     boundaries = getattr(prior, "boundaries", None)
 
     # Storage
@@ -285,8 +556,10 @@ def _mcmc_chain_worker(args):
     total_steps = warmup_steps + production_steps
 
     acceptances = 0
-    window_acceptances = 0
-    window_size = min(50, warmup_steps // 2) if warmup_steps >= 10 else 10
+    da_adapter = None
+    if tune and warmup_steps > 0 and method_lower != "imh":
+        init_sz = proposal_std if method_lower == "mala" else step_size
+        da_adapter = DualAveragingAdapter(init_sz, target_accept=target_accept)
 
     for step in range(total_steps):
         is_warmup = step < warmup_steps
@@ -295,20 +568,101 @@ def _mcmc_chain_worker(args):
             step_mode = "imh" if float(rng.uniform(0.0, 1.0)) < 0.20 else "neutra_hmc"
 
         # Proposal
+        inner_acc_prob = None
         if step_mode == "hmc":
-            u_prop, K_curr, K_prop = Proposal.propose_hmc(
+            if inv_mass_matrix is not None:
+                u_prop, K_curr, K_prop = Proposal.propose_hmc_dense(
+                    u_curr,
+                    surrogate_grad,
+                    dim,
+                    inv_mass_matrix,
+                    hmc_steps,
+                    step_size,
+                    boundaries=boundaries,
+                    rng=rng,
+                    jitter_steps=jitter_steps,
+                )
+            else:
+                u_prop, K_curr, K_prop = Proposal.propose_hmc(
+                    u_curr,
+                    surrogate_grad,
+                    dim,
+                    mass_diag,
+                    hmc_steps,
+                    step_size,
+                    boundaries=boundaries,
+                    rng=rng,
+                    jitter_steps=jitter_steps,
+                )
+            if not math.isfinite(K_prop):
+                y_prop = y_curr
+                log_alpha_mh = -np.inf
+            else:
+                theta_prop = prior.map_u_to_theta(u_prop)
+                y_prop = log_likelihood(theta_prop)
+                log_alpha_mh = beta * (y_prop - y_curr) - (K_prop - K_curr)
+
+        elif step_mode == "surrogate_nuts":
+            (
+                u_prop,
+                surr_curr,
+                surr_prop,
+                mean_tree_acc,
+                _t_depth,
+                _n_leap,
+                _div,
+            ) = Proposal.propose_surrogate_nuts(
                 u_curr,
-                surrogate_grad,
+                _raw_surrogate_val_and_grad,
                 dim,
                 mass_diag,
-                hmc_steps,
                 step_size,
+                max_tree_depth=max_tree_depth,
                 boundaries=boundaries,
+                beta=beta,
                 rng=rng,
+                inv_mass_matrix=inv_mass_matrix,
             )
-            theta_prop = prior.map_u_to_theta(u_prop)
-            y_prop = log_likelihood(theta_prop)
-            log_alpha_mh = beta * (y_prop - y_curr) - (K_prop - K_curr)
+            inner_acc_prob = float(mean_tree_acc)
+            if np.array_equal(u_prop, u_curr):
+                y_prop = y_curr
+                log_alpha_mh = 0.0
+            else:
+                theta_prop = prior.map_u_to_theta(u_prop)
+                y_prop = log_likelihood(theta_prop)
+                log_alpha_mh = beta * ((y_prop - surr_prop) - (y_curr - surr_curr))
+
+        elif step_mode == "neutra_nuts":
+            (
+                u_prop,
+                lq_curr,
+                lq_prop,
+                lres_curr,
+                lres_prop,
+                mean_tree_acc,
+                _t_depth,
+                _n_leap,
+                _div,
+            ) = Proposal.propose_neutra_nuts(
+                u_curr,
+                basis,
+                dim,
+                mass_diag,
+                step_size,
+                max_tree_depth=max_tree_depth,
+                rng=rng,
+                inv_mass_matrix=inv_mass_matrix,
+            )
+            inner_acc_prob = float(mean_tree_acc)
+            if np.array_equal(u_prop, u_curr):
+                y_prop = y_curr
+                log_alpha_mh = 0.0
+            else:
+                theta_prop = prior.map_u_to_theta(u_prop)
+                y_prop = log_likelihood(theta_prop)
+                log_alpha_mh = (beta * y_prop - lq_prop - lres_prop) - (
+                    beta * y_curr - lq_curr - lres_curr
+                )
 
         elif step_mode == "mala":
             u_prop, log_q_prop_curr, log_q_curr_prop = Proposal.propose_mala(
@@ -336,6 +690,10 @@ def _mcmc_chain_worker(args):
             log_alpha_mh = beta * (y_prop - y_curr) - (lq_prop - lq_curr)
 
         elif step_mode == "neutra_hmc":
+            eff_hmc_steps = int(hmc_steps)
+            if jitter_steps and eff_hmc_steps > 1:
+                low = max(1, int(math.ceil(0.5 * eff_hmc_steps)))
+                eff_hmc_steps = int(rng.integers(low, eff_hmc_steps + 1))
             (
                 u_prop,
                 lq_curr,
@@ -350,7 +708,7 @@ def _mcmc_chain_worker(args):
                 basis,
                 dim,
                 mass_diag,
-                hmc_steps,
+                eff_hmc_steps,
                 step_size,
                 rng=rng,
             )
@@ -370,31 +728,43 @@ def _mcmc_chain_worker(args):
             raise ValueError(f"Unknown sampling method: {method}")
 
         # MH Correction
-        accepted = False
         if np.log(rng.uniform(0.0, 1.0)) < log_alpha_mh:
             u_curr = u_prop
             y_curr = y_prop
-            accepted = True
-            if is_warmup:
-                window_acceptances += 1
-            else:
+            if not is_warmup:
                 acceptances += 1
 
-        # Adaptive tuning during warmup (skip step size updates for pure IMH)
-        if (
-            is_warmup
-            and tune
-            and method_lower != "imh"
-            and (step + 1) % window_size == 0
-        ):
-            window_accept = window_acceptances / window_size
-            adjustment = np.exp(window_accept - target_accept)
-            adjustment = np.clip(adjustment, 0.5, 2.0)
-            if method_lower in ("hmc", "neutra_hmc", "hybrid_flow"):
-                step_size = np.clip(step_size * adjustment, 1e-5, 0.5)
-            elif method_lower == "mala":
-                proposal_std = np.clip(proposal_std * adjustment, 1e-5, 0.5)
-            window_acceptances = 0
+        # Per-step continuous Nesterov Dual Averaging during warmup (skip IMH steps)
+        if is_warmup and da_adapter is not None:
+            if step_mode != "imh":
+                da_stat = (
+                    inner_acc_prob
+                    if inner_acc_prob is not None
+                    else _mh_accept_prob(log_alpha_mh)
+                )
+                new_sz = da_adapter.update(da_stat)
+                if method_lower in (
+                    "hmc",
+                    "neutra_hmc",
+                    "hybrid_flow",
+                    "surrogate_nuts",
+                    "neutra_nuts",
+                ):
+                    step_size = new_sz
+                elif method_lower == "mala":
+                    proposal_std = new_sz
+            if step == warmup_steps - 1 and da_adapter.m > 0:
+                locked_sz = da_adapter.final_step_size()
+                if method_lower in (
+                    "hmc",
+                    "neutra_hmc",
+                    "hybrid_flow",
+                    "surrogate_nuts",
+                    "neutra_nuts",
+                ):
+                    step_size = locked_sz
+                elif method_lower == "mala":
+                    proposal_std = locked_sz
 
         # Save production samples
         if not is_warmup:
@@ -426,6 +796,8 @@ class Sampler:
         seed=None,
         surrogate=None,
         vectorized=False,
+        low_fidelity_log_likelihood=None,
+        low_fidelity_grad=None,
     ):
         """
         Initialize the Sampler.
@@ -480,6 +852,9 @@ class Sampler:
         self._logger = self._setup_logger()
         self.tuned_proposal_std = None
         self.tuned_step_size = None
+        self.tuned_mass_diag = None
+        self.tuned_inv_mass = None
+        self.last_multimodality_info = None
 
         if prior is not None:
             if not isinstance(prior, Prior):
@@ -487,6 +862,17 @@ class Sampler:
             self.prior = prior
         else:
             self.prior = Prior(dim=self.dimension)
+
+        self.low_fidelity_log_likelihood = low_fidelity_log_likelihood
+        self.low_fidelity_grad = low_fidelity_grad
+        if low_fidelity_log_likelihood is not None:
+            self.surrogate = _MultiFidelitySurrogate(
+                base_surrogate=self.surrogate,
+                prior=self.prior,
+                low_fidelity_log_likelihood=low_fidelity_log_likelihood,
+                low_fidelity_grad=low_fidelity_grad,
+                vectorized=self.vectorized,
+            )
 
     def _resolve_sampling_method(self, method):
         """Resolve 'auto' sampling method and validate surrogate/boundary compatibility."""
@@ -496,20 +882,59 @@ class Sampler:
 
         if method is None or str(method).lower() == "auto":
             if is_flow:
-                return "hmc" if has_periodic else "hybrid_flow"
+                if has_periodic:
+                    flow_per = getattr(self.surrogate, "periodic_mask", None)
+                    prior_per = np.asarray(is_per, dtype=bool)
+                    if flow_per is not None and np.array_equal(
+                        np.asarray(flow_per, dtype=bool), prior_per
+                    ):
+                        return "hybrid_flow"
+                    return "hmc"
+                return "hybrid_flow"
             return "hmc"
 
         method_lower = str(method).lower()
-        if method_lower in ("imh", "neutra_hmc", "hybrid_flow") and not is_flow:
+        if (
+            method_lower in ("imh", "neutra_hmc", "hybrid_flow", "neutra_nuts")
+            and not is_flow
+        ):
             raise ValueError(
                 f"Sampling method '{method}' requires a normalized density surrogate (FlowSurrogate)."
             )
-        if method_lower in ("neutra_hmc", "hybrid_flow") and has_periodic:
-            raise ValueError(
-                f"Sampling method '{method}' does not preserve periodic boundaries; "
-                "use method='hmc', 'mala', or 'imh'."
+        if (
+            method_lower in ("neutra_hmc", "hybrid_flow", "neutra_nuts")
+            and has_periodic
+        ):
+            flow_per = getattr(self.surrogate, "periodic_mask", None)
+            prior_per = np.asarray(is_per, dtype=bool)
+            if flow_per is None or not np.array_equal(
+                np.asarray(flow_per, dtype=bool), prior_per
+            ):
+                raise ValueError(
+                    f"Sampling method '{method}' requires FlowSurrogate(boundaries=...) "
+                    "matching prior.boundaries on periodic coordinates; "
+                    "otherwise use method='hmc', 'mala', 'surrogate_nuts', or 'imh'."
+                )
+        if method_lower == "surrogate_nuts" and not is_flow:
+            b_cls = (
+                self.surrogate.basis.__class__.__name__
+                if self.surrogate.basis is not None
+                else ""
             )
-        if method_lower not in ("hmc", "mala", "imh", "neutra_hmc", "hybrid_flow"):
+            if b_cls in ("HaarBasis", "WalshBasis"):
+                raise ValueError(
+                    f"Sampling method 'surrogate_nuts' requires smooth surrogate gradients, "
+                    f"which are zero almost everywhere for {b_cls}."
+                )
+        if method_lower not in (
+            "hmc",
+            "mala",
+            "imh",
+            "neutra_hmc",
+            "hybrid_flow",
+            "surrogate_nuts",
+            "neutra_nuts",
+        ):
             raise ValueError(f"Unknown sampling method: {method}")
         return method_lower
 
@@ -990,7 +1415,9 @@ class Sampler:
             else:
                 theta_batch = self.map_u_to_theta(U_batch)
                 if self.vectorized:
-                    vals = np.asarray(self.log_likelihood(theta_batch), dtype=float).ravel()
+                    vals = np.asarray(
+                        self.log_likelihood(theta_batch), dtype=float
+                    ).ravel()
                     if len(vals) != M:
                         raise ValueError(
                             f"Vectorized log_likelihood returned {len(vals)} values for batch size {M}."
@@ -1026,12 +1453,16 @@ class Sampler:
 
     def _de_mc_step(self, U, y, beta, rng, n_jobs=1, pool=None):
         """
-        Perform one Differential-Evolution MCMC (DE-MC) global mode-jumping step
-        on the walker ensemble U in [0, 1]^N (Ter Braak, 2006).
+        Perform one exact Red-Black Differential-Evolution MCMC (DE-MC) global
+        mode-jumping step on the walker ensemble U in [0, 1]^N (Ter Braak, 2006).
 
-        Uses symmetric cross-walker proposals alternating between stretch jumps
-        (gamma = 2.38 / sqrt(2N)) and full mode swaps (gamma = 1.0), respecting
-        reflective/periodic boundaries and exact (tempered) MH acceptance.
+        For N >= 4, randomly partitions {0, ..., N-1} into two disjoint halves
+        (S1, S2) with |S1|, |S2| >= 2:
+          1. Update all m in S1 in parallel using partners (r1, r2) from frozen S2.
+          2. Update all m in S2 in parallel using partners (r1, r2) from updated S1.
+        Each half-step is strictly reversible and preserves the product stationary
+        distribution prod_c p(u_c | d) with reflective/periodic boundaries.
+        For N == 3, falls back to an exact randomized sequential scan.
         """
         N, dim = U.shape
         if N < 3:
@@ -1039,31 +1470,45 @@ class Sampler:
 
         boundaries = getattr(self.prior, "boundaries", None)
         gamma_stretch = 2.38 / math.sqrt(2.0 * dim)
-        U_prop = np.empty_like(U)
-        for m in range(N):
-            # Sample two distinct partner indices != m
-            r1 = int(rng.integers(0, N - 1))
-            if r1 >= m:
-                r1 += 1
-            r2 = int(rng.integers(0, N - 2))
-            skip_a, skip_b = (m, r1) if m < r1 else (r1, m)
-            if r2 >= skip_a:
-                r2 += 1
-            if r2 >= skip_b:
-                r2 += 1
-            gamma = 1.0 if float(rng.uniform(0.0, 1.0)) < 0.2 else gamma_stretch
-            eps = rng.normal(0.0, 1e-4, size=dim)
-            u_cand = U[m] + gamma * (U[r1] - U[r2]) + eps
-            U_prop[m] = Proposal.apply_boundaries(u_cand, boundaries=boundaries)
-
-        y_prop = self._evaluate_target_batch(U_prop, n_jobs=n_jobs, pool=pool)
-        log_alpha = beta * (y_prop - y)
-        acc_mask = np.log(rng.uniform(0.0, 1.0, size=N)) < log_alpha
         U_next = U.copy()
         y_next = y.copy()
-        U_next[acc_mask] = U_prop[acc_mask]
-        y_next[acc_mask] = y_prop[acc_mask]
-        return U_next, y_next, float(np.mean(acc_mask))
+        total_acc = 0
+
+        def _update_subset(active_idx, donor_idx):
+            n_act = len(active_idx)
+            n_don = len(donor_idx)
+            U_prop = np.empty((n_act, dim), dtype=float)
+            for i, m in enumerate(active_idx):
+                # Draw two distinct partner indices strictly from the frozen donor subset
+                pair = rng.choice(n_don, size=2, replace=False)
+                r1 = donor_idx[int(pair[0])]
+                r2 = donor_idx[int(pair[1])]
+                gamma = 1.0 if float(rng.uniform(0.0, 1.0)) < 0.2 else gamma_stretch
+                eps = rng.normal(0.0, 1e-4, size=dim)
+                u_cand = U_next[m] + gamma * (U_next[r1] - U_next[r2]) + eps
+                U_prop[i] = Proposal.apply_boundaries(u_cand, boundaries=boundaries)
+
+            y_prop = self._evaluate_target_batch(U_prop, n_jobs=n_jobs, pool=pool)
+            log_alpha = beta * (y_prop - y_next[active_idx])
+            acc_mask = np.log(rng.uniform(0.0, 1.0, size=n_act)) < log_alpha
+            acc_idx = active_idx[acc_mask]
+            U_next[acc_idx] = U_prop[acc_mask]
+            y_next[acc_idx] = y_prop[acc_mask]
+            return int(np.sum(acc_mask))
+
+        if N >= 4:
+            perm = rng.permutation(N)
+            mid = N // 2
+            s1, s2 = perm[:mid], perm[mid:]
+            total_acc += _update_subset(s1, s2)
+            total_acc += _update_subset(s2, s1)
+        else:
+            # Exact randomized sequential scan for N == 3
+            for m in rng.permutation(N):
+                donors = np.array([j for j in range(N) if j != m], dtype=int)
+                total_acc += _update_subset(np.array([m], dtype=int), donors)
+
+        return U_next, y_next, float(total_acc) / float(N)
 
     def assess_multimodality(self, samples=None, n_probe=512, barrier_points=17):
         """
@@ -1086,9 +1531,16 @@ class Sampler:
         mode_scales = []
 
         # 1. Preferred: smooth surrogate multi-start Laplace modes (0 target evals)
+        probe_samples = (
+            samples
+            if samples is not None
+            else (self.history[-1]["samples"] if len(self.history) > 0 else None)
+        )
         if hasattr(self.surrogate, "_build_laplace_mixture"):
             try:
-                comps, _ = self.surrogate._build_laplace_mixture(n_probe=n_probe)
+                comps, _ = self.surrogate._build_laplace_mixture(
+                    n_probe=n_probe, extra_starts=probe_samples
+                )
                 for um, l_chol, _, _, log_zw in comps:
                     modes_u.append(np.asarray(um, dtype=float))
                     mode_log_w.append(float(log_zw))
@@ -1104,7 +1556,9 @@ class Sampler:
             if samples is not None:
                 u_arr = np.asarray(samples, dtype=float).reshape(-1, dim)
                 if len(u_arr) > 0:
-                    y_arr = np.asarray(self.surrogate.evaluate(u_arr), dtype=float).ravel()
+                    y_arr = np.asarray(
+                        self.surrogate.evaluate(u_arr), dtype=float
+                    ).ravel()
                     order = np.argsort(y_arr)[::-1]
                     merge_r = 0.12 * math.sqrt(dim)
                     counts = []
@@ -1156,14 +1610,11 @@ class Sampler:
         for i in range(n_modes):
             for j in range(i + 1, n_modes):
                 dist = float(np.linalg.norm(modes_u[i] - modes_u[j]))
-                scale_ij = math.sqrt(
-                    0.5 * (mode_scales[i] ** 2 + mode_scales[j] ** 2)
-                )
+                scale_ij = math.sqrt(0.5 * (mode_scales[i] ** 2 + mode_scales[j] ** 2))
                 min_sep = min(min_sep, dist / max(scale_ij, 1e-6))
-                seg = (
-                    (1.0 - ts[:, np.newaxis]) * modes_u[i][np.newaxis, :]
-                    + ts[:, np.newaxis] * modes_u[j][np.newaxis, :]
-                )
+                seg = (1.0 - ts[:, np.newaxis]) * modes_u[i][np.newaxis, :] + ts[
+                    :, np.newaxis
+                ] * modes_u[j][np.newaxis, :]
                 seg_vals = np.asarray(self.surrogate.evaluate(seg), dtype=float).ravel()
                 valley = float(np.min(seg_vals))
                 barrier_ij = max(0.0, min(mode_vals[i], mode_vals[j]) - valley)
@@ -1176,9 +1627,7 @@ class Sampler:
         f_b = max_barrier / (max_barrier + 6.0) if max_barrier > 0.0 else 0.0
         score = float(np.clip(f_k * f_b, 0.0, 1.0))
         is_multi = bool(n_modes >= 2 and max_barrier >= 1.5)
-        rec_p_de = (
-            float(np.clip(0.10 + 0.30 * score, 0.10, 0.35)) if is_multi else 0.0
-        )
+        rec_p_de = float(np.clip(0.10 + 0.30 * score, 0.10, 0.35)) if is_multi else 0.0
 
         return {
             "is_multimodal": is_multi,
@@ -1207,6 +1656,9 @@ class Sampler:
         n_jobs,
         rng,
         pool=None,
+        jitter_steps=False,
+        max_tree_depth=6,
+        inv_mass_matrix=None,
     ):
         """
         Lock-step production ensemble mixing local exact MH steps with
@@ -1217,19 +1669,35 @@ class Sampler:
         n_chains = len(initial_states)
         dim = self.dimension
         is_flow = bool(getattr(self.surrogate, "is_normalized_density", False))
-        snap_arg = self.surrogate.get_snapshot() if is_flow else self.surrogate.basis
-        alpha_arg = None if is_flow else self.surrogate.alpha
+        use_snap_obj = is_flow or (not hasattr(self.surrogate, "fit_ridge")) or hasattr(self.surrogate, "low_fidelity_log_likelihood")
+        snap_arg = (
+            self.surrogate.get_snapshot() if use_snap_obj else self.surrogate.basis
+        )
+        alpha_arg = None if use_snap_obj else self.surrogate.alpha
         boundaries = getattr(self.prior, "boundaries", None)
 
         U_ens = np.asarray(initial_states, dtype=float).copy()
         y_ens = self._evaluate_target_batch(U_ens, n_jobs=n_jobs, pool=pool)
 
-        target_accept = 0.50 if method == "mala" else 0.65
+        if method in ("surrogate_nuts", "neutra_nuts"):
+            target_accept = 0.80
+        elif method == "mala":
+            target_accept = 0.50
+        else:
+            target_accept = 0.65
         step_sizes = np.full(n_chains, float(step_size), dtype=float)
         prop_stds = np.full(n_chains, float(proposal_std), dtype=float)
-        win_accs = np.zeros(n_chains, dtype=float)
-        win_counts = np.zeros(n_chains, dtype=int)
-        window_size = min(50, burn_in // 2) if burn_in >= 10 else 10
+        da_adapters = (
+            [
+                DualAveragingAdapter(
+                    float(prop_stds[c]) if method == "mala" else float(step_sizes[c]),
+                    target_accept=target_accept,
+                )
+                for c in range(n_chains)
+            ]
+            if (tune and burn_in > 0 and method != "imh")
+            else None
+        )
 
         total_steps = burn_in + num_steps * thinning
         all_samples = np.empty((n_chains, num_steps, dim), dtype=float)
@@ -1237,6 +1705,12 @@ class Sampler:
         prod_accepts = 0.0
         prod_steps = num_steps * thinning
         n_de_steps = 0
+        sqrt_mass = np.sqrt(mass_diag)
+        surr_grad_basis = (
+            (lambda u_in: self.surrogate.gradient(u_in, pool=None))
+            if (not is_flow)
+            else None
+        )
 
         for step in range(total_steps):
             is_warmup = step < burn_in
@@ -1252,6 +1726,8 @@ class Sampler:
             else:
                 seeds = rng.integers(0, 2**31 - 1, size=n_chains).tolist()
                 acc_vec = np.zeros(n_chains, dtype=float)
+                accept_prob_vec = np.zeros(n_chains, dtype=float)
+                local_step_mask = np.ones(n_chains, dtype=bool)
                 if pool is not None and n_chains > 1:
                     n_procs = resolve_pool_size(pool, n_jobs)
                     n_chunks = min(n_chains, max(1, int(n_procs)))
@@ -1287,6 +1763,9 @@ class Sampler:
                             seeds[c],
                             float(y_ens[c]),
                             1.0,
+                            bool(jitter_steps),
+                            int(max_tree_depth),
+                            inv_mass_matrix,
                         )
                         for c in range(n_chains)
                     ]
@@ -1296,56 +1775,151 @@ class Sampler:
                         for cb in chunk_bounds
                     ]
                     chunk_results = pool_map(
-                        pool, _mcmc_adaptation_chunk_worker, chunk_args
+                        pool, _mcmc_single_step_cont_chunk_worker, chunk_args
                     )
                     worker_results = [it for sub in chunk_results for it in sub]
-                    for c, (s_c, y_c, r_c) in enumerate(worker_results):
-                        U_ens[c] = s_c[-1]
-                        y_ens[c] = y_c[-1]
+                    for c, (u_c, y_c, r_c, ap_c, used_loc) in enumerate(worker_results):
+                        U_ens[c] = u_c
+                        y_ens[c] = y_c
                         acc_vec[c] = float(r_c)
-                else:
-                    for c in range(n_chains):
-                        s_c, y_c, r_c = _mcmc_chain_worker(
-                            (
-                                self.prior,
-                                snap_arg,
-                                alpha_arg,
-                                self.log_likelihood,
-                                c,
-                                1,
-                                0,
-                                1,
-                                U_ens[c],
-                                method,
-                                float(prop_stds[c]),
-                                hmc_steps,
-                                float(step_sizes[c]),
-                                mass_diag,
-                                False,
-                                seeds[c],
-                                float(y_ens[c]),
-                                1.0,
+                        accept_prob_vec[c] = float(ap_c)
+                        local_step_mask[c] = bool(used_loc)
+                elif (
+                    (not is_flow)
+                    and method in ("hmc", "mala")
+                    and inv_mass_matrix is None
+                ):
+                    chain_rngs = [np.random.default_rng(s) for s in seeds]
+                    if method == "hmc":
+                        P_init = np.array(
+                            [cr.normal(0.0, sqrt_mass) for cr in chain_rngs],
+                            dtype=float,
+                        )
+                        n_steps_vec = None
+                        if jitter_steps and hmc_steps > 1:
+                            low = max(1, int(math.ceil(0.5 * hmc_steps)))
+                            n_steps_vec = np.array(
+                                [
+                                    int(cr.integers(low, hmc_steps + 1))
+                                    for cr in chain_rngs
+                                ],
+                                dtype=int,
+                            )
+                        U_prop, K_curr, K_prop = Proposal.propose_hmc_batched(
+                            U_ens,
+                            surr_grad_basis,
+                            dim,
+                            mass_diag,
+                            hmc_steps,
+                            step_sizes,
+                            boundaries=boundaries,
+                            P_curr=P_init,
+                            hmc_steps_per_walker=n_steps_vec,
+                        )
+                        y_prop = self._evaluate_target_batch(
+                            U_prop, n_jobs=1, pool=None
+                        )
+                        log_alpha_mh = (y_prop - y_ens) - (K_prop - K_curr)
+                    else:
+                        noise_init = np.array(
+                            [cr.normal(0.0, 1.0, size=dim) for cr in chain_rngs],
+                            dtype=float,
+                        )
+                        U_prop, lq_prop_curr, lq_curr_prop = (
+                            Proposal.propose_mala_batched(
+                                U_ens,
+                                surr_grad_basis,
+                                dim,
+                                prop_stds,
+                                boundaries=boundaries,
+                                noise=noise_init,
                             )
                         )
-                        U_ens[c] = s_c[-1]
-                        y_ens[c] = y_c[-1]
+                        valid_m = np.isfinite(lq_curr_prop)
+                        y_prop = y_ens.copy()
+                        log_alpha_mh = np.full(n_chains, -np.inf, dtype=float)
+                        if np.any(valid_m):
+                            y_v = self._evaluate_target_batch(
+                                U_prop[valid_m], n_jobs=1, pool=None
+                            )
+                            y_prop[valid_m] = y_v
+                            log_alpha_mh[valid_m] = (
+                                (y_v - y_ens[valid_m])
+                                + lq_curr_prop[valid_m]
+                                - lq_prop_curr[valid_m]
+                            )
+                    accept_prob_vec = _mh_accept_prob_batch(log_alpha_mh)
+                    u_acc = np.array(
+                        [cr.uniform(0.0, 1.0) for cr in chain_rngs], dtype=float
+                    )
+                    acc_mask = np.log(u_acc) < log_alpha_mh
+                    U_ens[acc_mask] = U_prop[acc_mask]
+                    y_ens[acc_mask] = y_prop[acc_mask]
+                    acc_vec = acc_mask.astype(float)
+                else:
+                    specs = [
+                        (
+                            c,
+                            1,
+                            0,
+                            1,
+                            U_ens[c],
+                            method,
+                            float(prop_stds[c]),
+                            hmc_steps,
+                            float(step_sizes[c]),
+                            mass_diag,
+                            False,
+                            seeds[c],
+                            float(y_ens[c]),
+                            1.0,
+                            bool(jitter_steps),
+                            int(max_tree_depth),
+                            inv_mass_matrix,
+                        )
+                        for c in range(n_chains)
+                    ]
+                    worker_results = _mcmc_single_step_cont_chunk_worker(
+                        (self.prior, snap_arg, alpha_arg, self.log_likelihood, specs)
+                    )
+                    for c, (u_c, y_c, r_c, ap_c, used_loc) in enumerate(worker_results):
+                        U_ens[c] = u_c
+                        y_ens[c] = y_c
                         acc_vec[c] = float(r_c)
+                        accept_prob_vec[c] = float(ap_c)
+                        local_step_mask[c] = bool(used_loc)
 
-                if is_warmup and tune and method != "imh":
-                    win_accs += acc_vec
-                    win_counts += 1
+                if is_warmup and da_adapters is not None:
                     for c in range(n_chains):
-                        if win_counts[c] >= window_size:
-                            w_acc = win_accs[c] / win_counts[c]
-                            adj = float(np.clip(math.exp(w_acc - target_accept), 0.5, 2.0))
-                            if method in ("hmc", "neutra_hmc", "hybrid_flow"):
-                                step_sizes[c] = float(np.clip(step_sizes[c] * adj, 1e-5, 0.5))
+                        if local_step_mask[c]:
+                            new_sz = da_adapters[c].update(float(accept_prob_vec[c]))
+                            if method in (
+                                "hmc",
+                                "neutra_hmc",
+                                "hybrid_flow",
+                                "surrogate_nuts",
+                                "neutra_nuts",
+                            ):
+                                step_sizes[c] = new_sz
                             elif method == "mala":
-                                prop_stds[c] = float(np.clip(prop_stds[c] * adj, 1e-5, 0.5))
-                            win_accs[c] = 0.0
-                            win_counts[c] = 0
+                                prop_stds[c] = new_sz
                 if not is_warmup:
                     prod_accepts += float(np.sum(acc_vec))
+
+            if is_warmup and step == burn_in - 1 and da_adapters is not None:
+                for c in range(n_chains):
+                    if da_adapters[c].m > 0:
+                        locked_sz = da_adapters[c].final_step_size()
+                        if method in (
+                            "hmc",
+                            "neutra_hmc",
+                            "hybrid_flow",
+                            "surrogate_nuts",
+                            "neutra_nuts",
+                        ):
+                            step_sizes[c] = locked_sz
+                        elif method == "mala":
+                            prop_stds[c] = locked_sz
 
             if not is_warmup:
                 p_step = step - burn_in
@@ -1488,6 +2062,207 @@ class Sampler:
         idx = np.concatenate([lev_idx, rem_idx[top_res_local]])
         return U_init[idx], y_init[idx]
 
+    @staticmethod
+    def _adapt_mass_diag(U, eta=0.05, min_var=1e-6, max_var=1.0):
+        """
+        Estimate diagonal HMC mass matrix M_diag ~ 1 / Var(u) with shrinkage
+        toward the mean marginal variance and unit geometric-mean normalization
+        so global step_size tuning remains scale-invariant.
+        """
+        U_arr = np.asarray(U, dtype=float)
+        if U_arr.ndim != 2 or len(U_arr) < 2:
+            return np.ones(U_arr.shape[-1], dtype=float)
+        var_hat = np.var(U_arr, axis=0, ddof=1)
+        var_mean = float(np.mean(var_hat))
+        if not np.isfinite(var_mean) or var_mean <= 0.0:
+            return np.ones(U_arr.shape[1], dtype=float)
+        inv_m = np.clip((1.0 - eta) * var_hat + eta * var_mean, min_var, max_var)
+        m_diag = 1.0 / inv_m
+        # Normalize to unit geometric mean so DualAveragingAdapter's step_size scale stays calibrated
+        geom_mean = float(np.exp(np.mean(np.log(m_diag))))
+        if np.isfinite(geom_mean) and geom_mean > 0.0:
+            m_diag = m_diag / geom_mean
+        return m_diag
+
+    @staticmethod
+    def _adapt_inv_mass_matrix(U, shrinkage=0.05, min_var=1e-6):
+        """
+        Estimate a dense SPD inverse mass matrix A = M^{-1} ~ Cov(u) with
+        diagonal shrinkage and unit determinant normalization (geometric mean
+        of eigenvalues == 1.0) so global step_size tuning stays scale-invariant.
+        """
+        U_arr = np.asarray(U, dtype=float)
+        if U_arr.ndim != 2 or len(U_arr) < 2:
+            return np.eye(U_arr.shape[-1], dtype=float)
+        d = U_arr.shape[1]
+        cov = np.cov(U_arr, rowvar=False, ddof=1)
+        if cov.ndim == 0:
+            cov = np.array([[float(cov)]], dtype=float)
+        cov = 0.5 * (cov + cov.T)
+        diag_cov = np.diag(np.diag(cov))
+        eta = float(np.clip(shrinkage, 0.0, 1.0))
+        A = (1.0 - eta) * cov + eta * diag_cov + float(min_var) * np.eye(d, dtype=float)
+        A = 0.5 * (A + A.T)
+        sign, logdet = np.linalg.slogdet(A)
+        if sign > 0 and math.isfinite(logdet):
+            scale = math.exp(logdet / float(d))
+            if scale > 0.0 and math.isfinite(scale):
+                A = A / scale
+        return A
+
+    def _resolve_nuts_max_tree_depth(
+        self, max_tree_depth="auto", residual_std=None, in_adaptation=False
+    ):
+        """Resolve explicit or auto-gated NUTS max tree depth in [1, 10]."""
+        if not isinstance(max_tree_depth, str):
+            return max(1, min(int(max_tree_depth), 10))
+        if max_tree_depth.strip().lower() != "auto":
+            raise ValueError(
+                f"Invalid max_tree_depth '{max_tree_depth}'. Use 'auto' or an integer in [1, 10]."
+            )
+        if residual_std is None and len(getattr(self, "history", ())) > 0:
+            last = self.history[-1]
+            u_h = np.asarray(last["samples"], dtype=float)
+            y_h = np.asarray(last["target_values"], dtype=float)
+            try:
+                is_flow = bool(getattr(self.surrogate, "is_normalized_density", False))
+                y_hat = (
+                    self.surrogate.log_prob(u_h)
+                    if is_flow
+                    and getattr(self.surrogate, "residual_surrogate", None) is None
+                    else self.surrogate.evaluate(u_h)
+                )
+                residual_std = float(np.std(y_h - y_hat))
+            except Exception:
+                residual_std = None
+        if residual_std is None or not math.isfinite(residual_std):
+            depth = 4
+        elif residual_std < 0.5:
+            depth = 6
+        elif residual_std < 1.2:
+            depth = 4
+        elif residual_std < 2.0:
+            depth = 3
+        else:
+            depth = 2
+        if in_adaptation:
+            depth = min(depth, 4)
+        return depth
+
+    def _resolve_mass_matrix_type(self, mass_matrix_type, method):
+        """Validate mass_matrix_type and apply dim <= 64 and reflective-NUTS guardrails."""
+        mtype = str(mass_matrix_type).strip().lower()
+        if mtype not in ("diagonal", "dense"):
+            raise ValueError(
+                f"Unknown mass_matrix_type '{mass_matrix_type}'. Choose 'diagonal' or 'dense'."
+            )
+        if mtype == "dense" and self.dimension > 64:
+            self._logger.warning(
+                "mass_matrix_type='dense' is capped at dim <= 64 (got dim=%d); "
+                "falling back to 'diagonal'.",
+                self.dimension,
+            )
+            return "diagonal"
+        if mtype == "dense" and method == "surrogate_nuts":
+            is_per = getattr(self.prior, "is_periodic", None)
+            all_per = bool(
+                is_per is not None and len(is_per) == self.dimension and np.all(is_per)
+            )
+            if not all_per:
+                msg = (
+                    "surrogate_nuts with reflective boundaries requires a diagonal mass matrix "
+                    "to preserve mirror-tiling equivariance; falling back to 'diagonal'."
+                )
+                self._logger.warning(msg)
+                warnings.warn(msg, UserWarning, stacklevel=3)
+                return "diagonal"
+        return mtype
+
+    def _acquire_epistemic_anchors(
+        self, U_init, U_mcmc, m_new, rng, gamma=0.25, pool=None
+    ):
+        """
+        Epistemic active anchor acquisition on [0, 1]^N.
+        Reserves 20% of `m_new` slots for pure uniform defense and selects the
+        remaining slots greedily from a cheap candidate pool maximizing:
+            a(u) = gamma * (L_tilde(u) - max L_tilde_cand)
+                 + 0.5 * log(max(u_epist(u), 1e-12))
+        with a diversity exclusion radius of 0.05 * sqrt(N).
+        """
+        d = self.dimension
+        m_new = max(1, int(m_new))
+        n_def = max(1, int(round(0.20 * m_new)))
+        n_acq = m_new - n_def
+        U_def = rng.uniform(0.0, 1.0, size=(n_def, d))
+        if n_acq <= 0:
+            return U_def
+
+        n_cand = max(256, 8 * n_acq)
+        U_cand = rng.uniform(0.0, 1.0, size=(n_cand, d))
+        L_cand = np.asarray(
+            self.surrogate.evaluate(U_cand, pool=pool), dtype=float
+        ).ravel()
+
+        is_flow = bool(getattr(self.surrogate, "is_normalized_density", False))
+        basis_obj = getattr(self.surrogate, "basis", None)
+        use_basis_lev = (
+            (not is_flow)
+            and (basis_obj is not None)
+            and hasattr(basis_obj, "get_gram_matrix")
+        )
+
+        if use_basis_lev:
+            Phi_c = basis_obj.evaluate(U_cand, pool=pool)
+            Phi_u = basis_obj.evaluate(U_init, pool=pool)
+            Phi_m = basis_obj.evaluate(U_mcmc, pool=pool)
+            G = basis_obj.get_gram_matrix()
+            C = (Phi_u.T @ Phi_u) + (Phi_m.T @ Phi_m) + float(self.lmbda) * G
+            try:
+                c_f, low_f = cho_factor(C, lower=True, check_finite=False)
+                X = cho_solve((c_f, low_f), Phi_c.T, check_finite=False)
+            except np.linalg.LinAlgError:
+                X = np.linalg.pinv(C) @ Phi_c.T
+            u_epist = np.maximum(np.sum(Phi_c * X.T, axis=1), 0.0)
+        else:
+            ref_pool = np.vstack([U_init, U_mcmc]) if len(U_init) > 0 else U_mcmc
+            u_epist = np.empty(n_cand, dtype=float)
+            chunk = max(1, min(n_cand, 2_000_000 // max(1, len(ref_pool))))
+            for start in range(0, n_cand, chunk):
+                end = min(n_cand, start + chunk)
+                diff = U_cand[start:end, None, :] - ref_pool[None, :, :]
+                u_epist[start:end] = np.min(np.sum(diff * diff, axis=2), axis=1)
+
+        L_max = float(np.max(L_cand))
+        score = float(gamma) * (L_cand - L_max) + 0.5 * np.log(
+            np.maximum(u_epist, 1e-12)
+        )
+
+        # Greedy diverse selection
+        excl_r2 = (0.05 * math.sqrt(float(d))) ** 2
+        order = np.argsort(score)[::-1]
+        picked_idx = []
+        for idx in order:
+            cand = U_cand[idx]
+            if not picked_idx:
+                picked_idx.append(int(idx))
+            else:
+                dists2 = np.sum((U_cand[picked_idx] - cand[None, :]) ** 2, axis=1)
+                if float(np.min(dists2)) >= excl_r2:
+                    picked_idx.append(int(idx))
+            if len(picked_idx) >= n_acq:
+                break
+        if len(picked_idx) < n_acq:
+            picked_set = set(picked_idx)
+            for idx in order:
+                if int(idx) not in picked_set:
+                    picked_idx.append(int(idx))
+                    picked_set.add(int(idx))
+                if len(picked_idx) >= n_acq:
+                    break
+
+        U_acq = U_cand[picked_idx]
+        return np.vstack([U_acq, U_def])
+
     def fit_surrogate(
         self,
         num_samples,
@@ -1497,6 +2272,10 @@ class Sampler:
         hmc_steps=10,
         step_size=0.01,
         mass_diag=None,
+        adapt_mass_matrix=False,
+        jitter_steps=False,
+        surrogate_clip_range=500.0,
+        bulk_weight_gamma=0.0,
         tau_Z=1e-3,
         tau_alpha=1e-3,
         tau_R2=0.95,
@@ -1526,6 +2305,10 @@ class Sampler:
         tempering_iters=0,
         de_jump_prob=0.0,
         pool=None,
+        max_tree_depth="auto",
+        mass_matrix_type="diagonal",
+        anchor_acquisition="uniform",
+        acquisition_gamma=0.25,
     ):
         """
         Run the BASILAR (Bayesian-Aitchisonian Sampler and Integrator with Log-surrogate Adaptive Regression) algorithm with dynamic adaptation.
@@ -1608,17 +2391,40 @@ class Sampler:
         if not (0.0 <= de_jump_prob <= 1.0):
             raise ValueError("de_jump_prob must be in [0.0, 1.0].")
 
-        # Reset history for a fresh adaptation run
+        # Reset history and stale caches for a fresh adaptation run
         self.history = []
+        self.last_multimodality_info = None
 
         # Initialize proposal tuning trackers with user input
         self.tuned_proposal_std = proposal_std
         self.tuned_step_size = step_size
 
+        eff_mass_type = self._resolve_mass_matrix_type(mass_matrix_type, method)
+        user_mass_diag = mass_diag is not None
         if mass_diag is None:
-            mass_diag = np.ones(dim)
+            mass_diag = np.ones(dim, dtype=float)
         else:
             mass_diag = np.asarray(mass_diag, dtype=float)
+        self.tuned_mass_diag = mass_diag.copy()
+        inv_mass_matrix = np.eye(dim, dtype=float) if eff_mass_type == "dense" else None
+        self.tuned_inv_mass = (
+            inv_mass_matrix.copy() if inv_mass_matrix is not None else None
+        )
+
+        if method in ("surrogate_nuts", "neutra_nuts"):
+            target_accept_adapt = 0.80
+        elif method == "mala":
+            target_accept_adapt = 0.50
+        else:
+            target_accept_adapt = 0.65
+        da_adapt = (
+            DualAveragingAdapter(
+                proposal_std if method == "mala" else step_size,
+                target_accept=target_accept_adapt,
+            )
+            if method != "imh"
+            else None
+        )
 
         rng = self._resolve_rng(seed)
 
@@ -1634,8 +2440,22 @@ class Sampler:
 
         with pool_context as pool:
             # --- Phase 1: Initialization (k=0) ---
-            # Generate N points uniformly distributed in [0, 1]^dim
-            U = rng.uniform(0.0, 1.0, size=(N, dim))
+            # Generate N low-discrepancy points in (0, 1)^dim via Owen-scrambled Sobol QMC
+            # (falls back to pseudo-random uniform above SciPy's 21201-D Sobol limit).
+            if dim <= 21201:
+                from scipy.stats import qmc
+
+                sobol_seed = int(rng.integers(0, 2**31 - 1))
+                sobol_engine = qmc.Sobol(d=dim, scramble=True, seed=sobol_seed)
+                with warnings.catch_warnings():
+                    warnings.filterwarnings(
+                        "ignore",
+                        message="The balance properties of Sobol' points require n to be a power of 2.",
+                        category=UserWarning,
+                    )
+                    U = np.clip(sobol_engine.random(n=N), 1e-12, 1.0 - 1e-12)
+            else:
+                U = rng.uniform(0.0, 1.0, size=(N, dim))
 
             # Evaluate target log-likelihood mapped to prior space (potentially in parallel)
             y = self._evaluate_target_batch(U, n_jobs=n_jobs, pool=pool)
@@ -1674,7 +2494,11 @@ class Sampler:
                     "uniform_pool_size": int(len(U_init)),
                     "basis_size": int(self.surrogate.J),
                     "nnz_coefficients": int(np.sum(np.abs(alpha) > 1e-10)),
-                    "beta": float(initial_beta if (tempering_iters > 0 and initial_beta < 1.0) else 1.0),
+                    "beta": float(
+                        initial_beta
+                        if (tempering_iters > 0 and initial_beta < 1.0)
+                        else 1.0
+                    ),
                 }
             )
             prev_multi_indices = (
@@ -1706,9 +2530,7 @@ class Sampler:
 
                 # Geometric inverse-temperature ramp for optional annealed exploration
                 is_tempered = (
-                    tempering_iters > 0
-                    and k <= tempering_iters
-                    and initial_beta < 1.0
+                    tempering_iters > 0 and k <= tempering_iters and initial_beta < 1.0
                 )
                 if is_tempered:
                     beta_k = float(
@@ -1737,7 +2559,7 @@ class Sampler:
                         is_init = getattr(pool, "_basis_initialized", False)
                         p_arg = None if is_init else self.prior
                         l_arg = None if is_init else self.log_likelihood
-                        if is_flow:
+                        if is_flow or (not hasattr(self.surrogate, "fit_ridge")) or hasattr(self.surrogate, "low_fidelity_log_likelihood"):
                             snap = self.surrogate.get_snapshot()
                             if isinstance(pool, MPICommPool):
                                 pool.bcast_state(surrogate_snapshot=snap)
@@ -1756,6 +2578,13 @@ class Sampler:
                         else:
                             b_arg = self.surrogate.basis
                             a_arg = self.surrogate.alpha
+                        eff_depth_k = (
+                            self._resolve_nuts_max_tree_depth(
+                                max_tree_depth, in_adaptation=True
+                            )
+                            if method in ("surrogate_nuts", "neutra_nuts")
+                            else 6
+                        )
                         specs = [
                             (
                                 m,
@@ -1772,6 +2601,9 @@ class Sampler:
                                 seeds[m],
                                 y[m],
                                 beta_k,
+                                bool(jitter_steps),
+                                int(eff_depth_k),
+                                inv_mass_matrix,
                             )
                             for m in range(N)
                         ]
@@ -1840,6 +2672,7 @@ class Sampler:
                                 step_size,
                                 boundaries=boundaries,
                                 rng=batch_rng,
+                                jitter_steps=jitter_steps,
                             )
                             y_prop = self._evaluate_target_batch(
                                 U_prop, n_jobs=1, pool=None
@@ -1862,6 +2695,12 @@ class Sampler:
                                 < log_alpha_mh
                             )
                         elif method == "neutra_hmc":
+                            eff_hmc_steps = int(hmc_steps)
+                            if jitter_steps and eff_hmc_steps > 1:
+                                low = max(1, int(math.ceil(0.5 * eff_hmc_steps)))
+                                eff_hmc_steps = int(
+                                    batch_rng.integers(low, eff_hmc_steps + 1)
+                                )
                             (
                                 U_prop,
                                 Lq_curr,
@@ -1876,7 +2715,7 @@ class Sampler:
                                 snap,
                                 dim,
                                 mass_diag,
-                                hmc_steps,
+                                eff_hmc_steps,
                                 step_size,
                                 rng=batch_rng,
                             )
@@ -1916,6 +2755,12 @@ class Sampler:
                                 )
                             do_hmc = ~do_imh
                             if np.any(do_hmc):
+                                eff_hmc_steps = int(hmc_steps)
+                                if jitter_steps and eff_hmc_steps > 1:
+                                    low = max(1, int(math.ceil(0.5 * eff_hmc_steps)))
+                                    eff_hmc_steps = int(
+                                        batch_rng.integers(low, eff_hmc_steps + 1)
+                                    )
                                 (
                                     u_h,
                                     lqc_h,
@@ -1930,7 +2775,7 @@ class Sampler:
                                     snap,
                                     dim,
                                     mass_diag,
-                                    hmc_steps,
+                                    eff_hmc_steps,
                                     step_size,
                                     rng=batch_rng,
                                 )
@@ -1961,14 +2806,115 @@ class Sampler:
                         y = y_next
 
                     acceptances = total_acceptances / float(n_adapt_steps)
+                elif (
+                    not is_flow
+                    and method in ("hmc", "mala")
+                    and inv_mass_matrix is None
+                ):
+                    # Batched serial walker evolution for basis surrogates: eliminates
+                    # per-walker gradient dispatch and enables true vectorized likelihood calls,
+                    # while using per-walker RNG streams for exact serial-vs-parallel reproducibility.
+                    walker_rngs = [np.random.default_rng(s) for s in seeds]
+                    sqrt_mass = np.sqrt(mass_diag)
+                    boundaries = getattr(self.prior, "boundaries", None)
+                    surr_grad = (
+                        (lambda u_in: beta_k * self.surrogate.gradient(u_in, pool=None))
+                        if beta_k != 1.0
+                        else (lambda u_in: self.surrogate.gradient(u_in, pool=None))
+                    )
+
+                    total_acceptances = 0
+                    for _adapt_step in range(n_adapt_steps):
+                        U_next = U.copy()
+                        y_next = y.copy()
+
+                        if method == "hmc":
+                            P_init = np.array(
+                                [wr.normal(0.0, sqrt_mass) for wr in walker_rngs],
+                                dtype=float,
+                            )
+                            n_steps_vec = None
+                            if jitter_steps and hmc_steps > 1:
+                                low = max(1, int(math.ceil(0.5 * hmc_steps)))
+                                n_steps_vec = np.array(
+                                    [
+                                        int(wr.integers(low, hmc_steps + 1))
+                                        for wr in walker_rngs
+                                    ],
+                                    dtype=int,
+                                )
+                            U_prop, K_curr, K_prop = Proposal.propose_hmc_batched(
+                                U,
+                                surr_grad,
+                                dim,
+                                mass_diag,
+                                hmc_steps,
+                                step_size,
+                                boundaries=boundaries,
+                                P_curr=P_init,
+                                hmc_steps_per_walker=n_steps_vec,
+                            )
+                            y_prop = self._evaluate_target_batch(
+                                U_prop, n_jobs=1, pool=None
+                            )
+                            log_alpha_mh = beta_k * (y_prop - y) - (K_prop - K_curr)
+                        else:
+                            noise_init = np.array(
+                                [wr.normal(0.0, 1.0, size=dim) for wr in walker_rngs],
+                                dtype=float,
+                            )
+                            U_prop, lq_prop_curr, lq_curr_prop = (
+                                Proposal.propose_mala_batched(
+                                    U,
+                                    surr_grad,
+                                    dim,
+                                    proposal_std,
+                                    boundaries=boundaries,
+                                    noise=noise_init,
+                                )
+                            )
+                            valid_m = np.isfinite(lq_curr_prop)
+                            y_prop = y.copy()
+                            log_alpha_mh = np.full(N, -np.inf, dtype=float)
+                            if np.any(valid_m):
+                                y_v = self._evaluate_target_batch(
+                                    U_prop[valid_m], n_jobs=1, pool=None
+                                )
+                                y_prop[valid_m] = y_v
+                                log_alpha_mh[valid_m] = (
+                                    beta_k * (y_v - y[valid_m])
+                                    + lq_curr_prop[valid_m]
+                                    - lq_prop_curr[valid_m]
+                                )
+
+                        u_acc = np.array(
+                            [wr.uniform(0.0, 1.0) for wr in walker_rngs],
+                            dtype=float,
+                        )
+                        acc_mask = np.log(u_acc) < log_alpha_mh
+                        U_next[acc_mask] = U_prop[acc_mask]
+                        y_next[acc_mask] = y_prop[acc_mask]
+                        total_acceptances += int(np.sum(acc_mask))
+                        U = U_next
+                        y = y_next
+
+                    acceptances = total_acceptances / float(n_adapt_steps)
                 else:
                     # Prepare arguments for serial MCMC execution
+                    use_snap_obj = is_flow or (not hasattr(self.surrogate, "fit_ridge")) or hasattr(self.surrogate, "low_fidelity_log_likelihood")
                     snap_arg = (
                         self.surrogate.get_snapshot()
-                        if is_flow
+                        if use_snap_obj
                         else self.surrogate.basis
                     )
-                    alpha_arg = None if is_flow else self.surrogate.alpha
+                    alpha_arg = None if use_snap_obj else self.surrogate.alpha
+                    eff_depth_k = (
+                        self._resolve_nuts_max_tree_depth(
+                            max_tree_depth, in_adaptation=True
+                        )
+                        if method in ("surrogate_nuts", "neutra_nuts")
+                        else 6
+                    )
                     args_list = [
                         (
                             self.prior,
@@ -1989,6 +2935,9 @@ class Sampler:
                             seeds[m],
                             y[m],
                             beta_k,
+                            bool(jitter_steps),
+                            int(eff_depth_k),
+                            inv_mass_matrix,
                         )
                         for m in range(N)
                     ]
@@ -2024,9 +2973,18 @@ class Sampler:
                 # Step 2.3: Update coefficients via Ridge or LASSO/Elastic-Net on the
                 # combined pool of initial uniform samples + current MCMC samples.
                 if resample_uniform:
-                    U_unif = rng.uniform(
-                        0.0, 1.0, size=(max(int(N * resample_fraction), 1), dim)
-                    )
+                    m_new = max(int(N * resample_fraction), 1)
+                    if str(anchor_acquisition).strip().lower() == "epistemic":
+                        U_unif = self._acquire_epistemic_anchors(
+                            U_init,
+                            U,
+                            m_new=m_new,
+                            rng=rng,
+                            gamma=acquisition_gamma,
+                            pool=pool,
+                        )
+                    else:
+                        U_unif = rng.uniform(0.0, 1.0, size=(m_new, dim))
                     y_unif = self._evaluate_target_batch(
                         U_unif, n_jobs=n_jobs, pool=pool
                     )
@@ -2049,15 +3007,25 @@ class Sampler:
                 # Optional active subspace adaptation before refitting
                 if (
                     adapt_subspace
-                    and self.surrogate.basis is not None
-                    and isinstance(self.surrogate.basis, ActiveSubspaceBasis)
+                    and (
+                        (
+                            self.surrogate.basis is not None
+                            and isinstance(self.surrogate.basis, ActiveSubspaceBasis)
+                        )
+                        or hasattr(self.surrogate, "update_subspace")
+                    )
                     and k % max(1, int(subspace_update_interval)) == 0
                     and patience_counter == 0
                 ):
+                    sub_rank = (
+                        self.surrogate.rank
+                        if hasattr(self.surrogate, "update_subspace")
+                        else self.surrogate.basis.rank
+                    )
                     sub_res = discover_active_subspace(
                         U_combined,
                         y_combined,
-                        rank=self.surrogate.basis.rank,
+                        rank=sub_rank,
                         method=subspace_method,
                         func=(
                             self.evaluate_target
@@ -2070,8 +3038,11 @@ class Sampler:
                             else None
                         ),
                     )
-                    self.surrogate.basis.update_subspace(sub_res["W1"])
-                    self.basis = self.surrogate.basis
+                    if hasattr(self.surrogate, "update_subspace"):
+                        self.surrogate.update_subspace(sub_res["W1"])
+                    else:
+                        self.surrogate.basis.update_subspace(sub_res["W1"])
+                        self.basis = self.surrogate.basis
                     subspace_rotated = True
 
                 if is_flow or not hasattr(self.surrogate, "fit_ridge"):
@@ -2086,7 +3057,12 @@ class Sampler:
                     alpha = np.asarray(self.surrogate.alpha, dtype=float)
                 elif fit_method_lower == "ridge":
                     alpha = self.surrogate.fit_ridge(
-                        U_combined, y_combined, lmbda=self.lmbda, pool=pool
+                        U_combined,
+                        y_combined,
+                        lmbda=self.lmbda,
+                        clip_range=surrogate_clip_range,
+                        bulk_weight_gamma=bulk_weight_gamma,
+                        pool=pool,
                     )
                 else:
                     alpha = self.surrogate.fit_lasso(
@@ -2098,6 +3074,8 @@ class Sampler:
                         refit_ridge=True,
                         prune=prune_basis,
                         prune_tol=prune_tol,
+                        clip_range=surrogate_clip_range,
+                        bulk_weight_gamma=bulk_weight_gamma,
                         pool=pool,
                     )
                     self.basis = self.surrogate.basis
@@ -2206,16 +3184,40 @@ class Sampler:
 
                 acc_rate = acceptances / N
 
-                # Dynamic global proposal parameter tuning during adaptation
+                # Dynamic global proposal parameter tuning via Nesterov Dual Averaging
                 # (skip on DE-MC iterations so HMC/MALA step size is never distorted)
-                target_accept = 0.50 if method == "mala" else 0.65
-                if method != "imh" and not did_de_jump:
-                    adjustment = np.exp(acc_rate - target_accept)
-                    adjustment = np.clip(adjustment, 0.8, 1.25)
-                    if method in ("hmc", "neutra_hmc", "hybrid_flow"):
-                        step_size = np.clip(step_size * adjustment, 1e-5, 0.5)
+                if da_adapt is not None and not did_de_jump:
+                    new_sz = da_adapt.update(acc_rate)
+                    if method in (
+                        "hmc",
+                        "neutra_hmc",
+                        "hybrid_flow",
+                        "surrogate_nuts",
+                        "neutra_nuts",
+                    ):
+                        step_size = new_sz
                     elif method == "mala":
-                        proposal_std = np.clip(proposal_std * adjustment, 1e-5, 0.5)
+                        proposal_std = new_sz
+
+                # Optional diagonal or dense mass-matrix adaptation with variance shrinkage
+                if (
+                    not user_mass_diag
+                    and not is_tempered
+                    and method
+                    in (
+                        "hmc",
+                        "neutra_hmc",
+                        "hybrid_flow",
+                        "surrogate_nuts",
+                        "neutra_nuts",
+                    )
+                    and len(U) >= max(4, dim + 1)
+                ):
+                    if eff_mass_type == "dense":
+                        inv_mass_matrix = self._adapt_inv_mass_matrix(U)
+                        mass_diag = 1.0 / np.maximum(np.diag(inv_mass_matrix), 1e-12)
+                    elif adapt_mass_matrix:
+                        mass_diag = self._adapt_mass_diag(U)
 
                 self.history.append(
                     {
@@ -2315,7 +3317,7 @@ class Sampler:
                             new_deg = self.basis.max_degree + 1
                             if max_basis_degree is not None:
                                 new_deg = min(new_deg, int(max_basis_degree))
-                            new_basis = self.basis.__class__(
+                            aniso_kwargs = dict(
                                 dimension=self.dimension,
                                 max_degree=new_deg,
                                 index_type="hyperbolic_cross",
@@ -2328,6 +3330,9 @@ class Sampler:
                                 ),
                                 max_terms=getattr(self.basis, "max_terms", None),
                             )
+                            if hasattr(self.basis, "family_names"):
+                                aniso_kwargs["families"] = list(self.basis.family_names)
+                            new_basis = self.basis.__class__(**aniso_kwargs)
                             self.surrogate.update_basis(new_basis)
                             self.basis = self.surrogate.basis
                             self._logger.info(
@@ -2359,8 +3364,25 @@ class Sampler:
 
             self._maybe_save_history_artifacts()
 
+        if da_adapt is not None and da_adapt.m > 0:
+            locked_sz = da_adapt.final_step_size()
+            if method in (
+                "hmc",
+                "neutra_hmc",
+                "hybrid_flow",
+                "surrogate_nuts",
+                "neutra_nuts",
+            ):
+                step_size = locked_sz
+            elif method == "mala":
+                proposal_std = locked_sz
+
         self.tuned_proposal_std = proposal_std
         self.tuned_step_size = step_size
+        self.tuned_mass_diag = mass_diag.copy()
+        self.tuned_inv_mass = (
+            inv_mass_matrix.copy() if inv_mass_matrix is not None else None
+        )
 
         return self.history
 
@@ -2382,6 +3404,11 @@ class Sampler:
         seed=None,
         pool=None,
         de_jump_prob=0.0,
+        jitter_steps=False,
+        max_tree_depth="auto",
+        mass_matrix_type="diagonal",
+        anchor_acquisition="uniform",
+        acquisition_gamma=0.25,
     ):
         """
         Run a production MCMC phase using the frozen, fully adapted surrogate.
@@ -2416,9 +3443,36 @@ class Sampler:
         method = self._resolve_sampling_method(method)
         is_flow = bool(getattr(self.surrogate, "is_normalized_density", False))
         if mass_diag is None:
-            mass_diag = np.ones(dim)
+            tuned_m = getattr(self, "tuned_mass_diag", None)
+            mass_diag = (
+                np.asarray(tuned_m, dtype=float).copy()
+                if tuned_m is not None
+                else np.ones(dim)
+            )
         else:
             mass_diag = np.asarray(mass_diag, dtype=float)
+
+        eff_mass_type = self._resolve_mass_matrix_type(mass_matrix_type, method)
+        if eff_mass_type == "dense":
+            tuned_inv = getattr(self, "tuned_inv_mass", None)
+            if tuned_inv is not None and tuned_inv.shape == (dim, dim):
+                inv_mass_matrix = np.asarray(tuned_inv, dtype=float).copy()
+            elif len(self.history) > 0 and len(self.history[-1]["samples"]) >= max(
+                4, dim + 1
+            ):
+                inv_mass_matrix = self._adapt_inv_mass_matrix(
+                    self.history[-1]["samples"]
+                )
+            else:
+                inv_mass_matrix = np.eye(dim, dtype=float)
+        else:
+            inv_mass_matrix = None
+
+        eff_max_depth = (
+            self._resolve_nuts_max_tree_depth(max_tree_depth, in_adaptation=False)
+            if method in ("surrogate_nuts", "neutra_nuts")
+            else 6
+        )
 
         if n_jobs == -1:
             n_jobs = get_available_cpus()
@@ -2515,15 +3569,23 @@ class Sampler:
                     n_jobs=n_jobs,
                     rng=rng,
                     pool=active_de_pool,
+                    jitter_steps=jitter_steps,
+                    max_tree_depth=eff_max_depth,
+                    inv_mass_matrix=inv_mass_matrix,
                 )
             rates = [mean_rate]
             chains_results = None
         else:
             # Prepare arguments for independent MCMC workers
-            snap_arg = (
-                self.surrogate.get_snapshot() if is_flow else self.surrogate.basis
+            use_snap_obj = (
+                is_flow
+                or (not hasattr(self.surrogate, "fit_ridge"))
+                or hasattr(self.surrogate, "low_fidelity_log_likelihood")
             )
-            alpha_arg = None if is_flow else self.surrogate.alpha
+            snap_arg = (
+                self.surrogate.get_snapshot() if use_snap_obj else self.surrogate.basis
+            )
+            alpha_arg = None if use_snap_obj else self.surrogate.alpha
             args_list = []
             for c in range(n_chains):
                 args_list.append(
@@ -2545,6 +3607,10 @@ class Sampler:
                         tune,
                         seeds[c],
                         None,
+                        1.0,
+                        bool(jitter_steps),
+                        int(eff_max_depth),
+                        inv_mass_matrix,
                     )
                 )
 
@@ -2554,7 +3620,9 @@ class Sampler:
 
             if want_pool:
                 prod_pool_ctx = (
-                    nullcontext(pool) if pool is not None else self.parallel_pool(n_jobs)
+                    nullcontext(pool)
+                    if pool is not None
+                    else self.parallel_pool(n_jobs)
                 )
                 try:
                     with prod_pool_ctx as active_pool:
@@ -2576,7 +3644,8 @@ class Sampler:
                             else:
                                 if getattr(active_pool, "_basis_initialized", False):
                                     pool_args = [
-                                        (None, a[1], a[2], None, *a[4:]) for a in args_list
+                                        (None, a[1], a[2], None, *a[4:])
+                                        for a in args_list
                                     ]
                                 else:
                                     pool_args = args_list
@@ -2588,7 +3657,9 @@ class Sampler:
                                             chunksize=1,
                                         )
                                     )
-                                    chains_results = [indexed[c] for c in range(n_chains)]
+                                    chains_results = [
+                                        indexed[c] for c in range(n_chains)
+                                    ]
                                 else:
                                     chains_results = pool_map(
                                         active_pool, _mcmc_chain_worker, pool_args
@@ -2608,22 +3679,174 @@ class Sampler:
                     )
 
             if not did_pool:
-                # Serial execution
-                chains_results = []
-                for args in args_list:
-                    chains_results.append(_mcmc_chain_worker(args))
+                if (
+                    (not is_flow)
+                    and method in ("hmc", "mala")
+                    and inv_mass_matrix is None
+                    and n_chains > 1
+                ):
+                    # Lock-step batched serial production for basis surrogates with exact
+                    # per-chain RNG draw order (bitwise parity with n_jobs > 1 workers).
+                    boundaries = getattr(self.prior, "boundaries", None)
+                    sqrt_mass = np.sqrt(mass_diag)
+                    surr_grad = lambda u_in: self.surrogate.gradient(u_in, pool=None)
+                    chain_rngs = [np.random.default_rng(s) for s in seeds]
+                    U_cur = np.asarray(initial_states, dtype=float).copy()
+                    y_cur = self._evaluate_target_batch(U_cur, n_jobs=1, pool=None)
+                    if method in ("surrogate_nuts", "neutra_nuts"):
+                        target_accept = 0.80
+                    elif method == "mala":
+                        target_accept = 0.50
+                    else:
+                        target_accept = 0.65
+                    step_sizes = np.full(n_chains, float(step_size), dtype=float)
+                    prop_stds = np.full(n_chains, float(proposal_std), dtype=float)
+                    da_adapters = (
+                        [
+                            DualAveragingAdapter(
+                                (
+                                    float(prop_stds[c])
+                                    if method == "mala"
+                                    else float(step_sizes[c])
+                                ),
+                                target_accept=target_accept,
+                            )
+                            for c in range(n_chains)
+                        ]
+                        if (tune and burn_in > 0)
+                        else None
+                    )
+                    total_steps = burn_in + num_steps * thinning
+                    all_samples = np.empty((n_chains, num_steps, dim), dtype=float)
+                    all_y = np.empty((n_chains, num_steps), dtype=float)
+                    prod_accepts = np.zeros(n_chains, dtype=float)
+                    prod_steps = num_steps * thinning
 
-            # Unpack results
-            all_samples = []
-            all_y = []
-            rates = []
-            for samples, y_vals, rate in chains_results:
-                all_samples.append(samples)
-                all_y.append(y_vals)
-                rates.append(rate)
+                    for step in range(total_steps):
+                        is_warmup = step < burn_in
+                        if method == "hmc":
+                            P_init = np.array(
+                                [cr.normal(0.0, sqrt_mass) for cr in chain_rngs],
+                                dtype=float,
+                            )
+                            n_steps_vec = None
+                            if jitter_steps and hmc_steps > 1:
+                                low = max(1, int(math.ceil(0.5 * hmc_steps)))
+                                n_steps_vec = np.array(
+                                    [
+                                        int(cr.integers(low, hmc_steps + 1))
+                                        for cr in chain_rngs
+                                    ],
+                                    dtype=int,
+                                )
+                            U_prop, K_curr, K_prop = Proposal.propose_hmc_batched(
+                                U_cur,
+                                surr_grad,
+                                dim,
+                                mass_diag,
+                                hmc_steps,
+                                step_sizes,
+                                boundaries=boundaries,
+                                P_curr=P_init,
+                                hmc_steps_per_walker=n_steps_vec,
+                            )
+                            y_prop = self._evaluate_target_batch(
+                                U_prop, n_jobs=1, pool=None
+                            )
+                            log_alpha_mh = (y_prop - y_cur) - (K_prop - K_curr)
+                        else:
+                            noise_init = np.array(
+                                [cr.normal(0.0, 1.0, size=dim) for cr in chain_rngs],
+                                dtype=float,
+                            )
+                            U_prop, lq_prop_curr, lq_curr_prop = (
+                                Proposal.propose_mala_batched(
+                                    U_cur,
+                                    surr_grad,
+                                    dim,
+                                    prop_stds,
+                                    boundaries=boundaries,
+                                    noise=noise_init,
+                                )
+                            )
+                            valid_m = np.isfinite(lq_curr_prop)
+                            y_prop = y_cur.copy()
+                            log_alpha_mh = np.full(n_chains, -np.inf, dtype=float)
+                            if np.any(valid_m):
+                                y_v = self._evaluate_target_batch(
+                                    U_prop[valid_m], n_jobs=1, pool=None
+                                )
+                                y_prop[valid_m] = y_v
+                                log_alpha_mh[valid_m] = (
+                                    (y_v - y_cur[valid_m])
+                                    + lq_curr_prop[valid_m]
+                                    - lq_prop_curr[valid_m]
+                                )
+                        u_acc = np.array(
+                            [cr.uniform(0.0, 1.0) for cr in chain_rngs], dtype=float
+                        )
+                        acc_mask = np.log(u_acc) < log_alpha_mh
+                        U_cur[acc_mask] = U_prop[acc_mask]
+                        y_cur[acc_mask] = y_prop[acc_mask]
+                        if is_warmup and da_adapters is not None:
+                            ap_vec = _mh_accept_prob_batch(log_alpha_mh)
+                            for c in range(n_chains):
+                                new_sz = da_adapters[c].update(float(ap_vec[c]))
+                                if method == "hmc":
+                                    step_sizes[c] = new_sz
+                                else:
+                                    prop_stds[c] = new_sz
+                            if step == burn_in - 1:
+                                for c in range(n_chains):
+                                    if da_adapters[c].m > 0:
+                                        locked_sz = da_adapters[c].final_step_size()
+                                        if method == "hmc":
+                                            step_sizes[c] = locked_sz
+                                        else:
+                                            prop_stds[c] = locked_sz
+                        elif not is_warmup:
+                            prod_accepts += acc_mask.astype(float)
+                            p_step = step - burn_in
+                            if p_step % thinning == 0:
+                                idx_out = p_step // thinning
+                                all_samples[:, idx_out, :] = U_cur
+                                all_y[:, idx_out] = y_cur
 
-            all_samples = np.array(all_samples)  # Shape (n_chains, num_steps, dim)
-            all_y = np.array(all_y)  # Shape (n_chains, num_steps)
+                    rates = (
+                        (prod_accepts / float(prod_steps)).tolist()
+                        if prod_steps > 0
+                        else [1.0] * n_chains
+                    )
+                else:
+                    # Serial execution fallback (single chain, flow, or IMH)
+                    chains_results = []
+                    for args in args_list:
+                        chains_results.append(_mcmc_chain_worker(args))
+
+                    all_samples = []
+                    all_y = []
+                    rates = []
+                    for samples, y_vals, rate in chains_results:
+                        all_samples.append(samples)
+                        all_y.append(y_vals)
+                        rates.append(rate)
+
+                    all_samples = np.array(
+                        all_samples
+                    )  # Shape (n_chains, num_steps, dim)
+                    all_y = np.array(all_y)  # Shape (n_chains, num_steps)
+            else:
+                # Unpack parallel results
+                all_samples = []
+                all_y = []
+                rates = []
+                for samples, y_vals, rate in chains_results:
+                    all_samples.append(samples)
+                    all_y.append(y_vals)
+                    rates.append(rate)
+
+                all_samples = np.array(all_samples)  # Shape (n_chains, num_steps, dim)
+                all_y = np.array(all_y)  # Shape (n_chains, num_steps)
 
         # Print diagnostics and stats
         from .utils import mcmc_diagnostics
@@ -2639,27 +3862,46 @@ class Sampler:
                 r_hat = diags["r_hat"]
                 ess = diags["ess"]
                 iact = diags["iact"]
+                r_hat_split = diags.get("r_hat_split", np.nan)
+                ess_bulk = diags.get("ess_bulk", np.nan)
+                ess_tail = diags.get("ess_tail", np.nan)
 
                 # Format strings for pretty logs
                 if dim == 1:
                     self._logger.info(
-                        "MCMC Diagnostics: R-hat = %.4f | ESS = %.1f | IACT = %.2f",
+                        "MCMC Diagnostics: R-hat = %.4f | Split R-hat = %.4f | "
+                        "ESS = %.1f (bulk: %.1f, tail: %.1f) | IACT = %.2f",
                         r_hat,
+                        r_hat_split,
                         ess,
+                        ess_bulk,
+                        ess_tail,
                         iact,
                     )
                 else:
                     self._logger.info(
                         "MCMC Diagnostics:\n"
-                        "  R-hat range: [%.4f, %.4f] (mean: %.4f)\n"
-                        "  ESS range:   [%.1f, %.1f] (total: %.1f)\n"
-                        "  IACT range:  [%.2f, %.2f] (mean: %.2f)",
+                        "  R-hat range:       [%.4f, %.4f] (mean: %.4f)\n"
+                        "  Split R-hat range: [%.4f, %.4f] (max: %.4f)\n"
+                        "  ESS range:         [%.1f, %.1f] (total: %.1f)\n"
+                        "  Bulk-ESS range:    [%.1f, %.1f] (min: %.1f)\n"
+                        "  Tail-ESS range:    [%.1f, %.1f] (min: %.1f)\n"
+                        "  IACT range:        [%.2f, %.2f] (mean: %.2f)",
                         np.min(r_hat),
                         np.max(r_hat),
                         np.mean(r_hat),
+                        np.nanmin(r_hat_split),
+                        np.nanmax(r_hat_split),
+                        np.nanmax(r_hat_split),
                         np.min(ess),
                         np.max(ess),
                         np.sum(ess),
+                        np.nanmin(ess_bulk),
+                        np.nanmax(ess_bulk),
+                        np.nanmin(ess_bulk),
+                        np.nanmin(ess_tail),
+                        np.nanmax(ess_tail),
+                        np.nanmin(ess_tail),
                         np.min(iact),
                         np.max(iact),
                         np.mean(iact),
@@ -2688,129 +3930,592 @@ class Sampler:
         self._maybe_save_production_artifacts(samples_out, y_out)
         return samples_out, y_out
 
+    @staticmethod
+    def _safe_cholesky_factor(cov, base_jitter=1e-8):
+        """Return lower Cholesky factor of a covariance matrix with adaptive jitter."""
+        d = cov.shape[0]
+        cov_sym = 0.5 * (cov + cov.T)
+        eye_d = np.eye(d, dtype=float)
+        for scale in (0.0, 1.0, 100.0, 1e4, 1e6):
+            jitter = base_jitter * scale
+            try:
+                # Zero the upper triangle: cho_factor leaves the original upper
+                # triangle untouched, which corrupts downstream `x @ l_chol.T`!
+                return np.tril(
+                    cho_factor(
+                        cov_sym + jitter * eye_d, lower=True, check_finite=False
+                    )[0]
+                )
+            except np.linalg.LinAlgError:
+                continue
+        var_diag = np.maximum(np.diag(cov_sym), base_jitter)
+        return np.diag(np.sqrt(var_diag))
+
+    def _split_evidence_folds(self, u_arr, y_arr, n_chains, fit_samples=None):
+        """
+        Choose an out-of-sample fitting strategy for proposal-based evidence
+        estimators (Truncated RIS and logit-normal Bridge sampling) to prevent
+        O(N / M_eff) in-sample overfitting bias.
+
+        Returns:
+            (fit_mode, folds) where each fold is (u_fit, u_eval, y_eval, n_chains_eval).
+        """
+        m, d = u_arr.shape
+        min_fit = max(d + 2, 16)
+
+        if fit_samples is not None:
+            u_fit = np.asarray(fit_samples, dtype=float)
+            if u_fit.ndim == 1:
+                u_fit = u_fit[:, np.newaxis]
+            elif u_fit.ndim == 3:
+                u_fit = u_fit.reshape(-1, d)
+            if len(u_fit) >= max(2, d + 1):
+                return "external", [(u_fit, u_arr, y_arr, n_chains)]
+
+        de_active = float(getattr(self, "last_prod_de_jump_prob", 0.0) or 0.0) > 0.0
+
+        # Prioritize disjoint production cross-fitting so warm-started chains do not
+        # retain correlation with history[-1]["samples"] (which biases GMM bridge).
+        if n_chains >= 2 and m % n_chains == 0:
+            steps_per_chain = m // n_chains
+            if de_active and steps_per_chain >= 40:
+                guard = max(2, int(round(0.05 * steps_per_chain)))
+                t_end_a = (steps_per_chain // 2) - guard
+                t_start_b = (steps_per_chain // 2) + guard
+                if t_end_a >= 2 and (steps_per_chain - t_start_b) >= 2:
+                    u_3d = u_arr.reshape(n_chains, steps_per_chain, d)
+                    y_2d = y_arr.reshape(n_chains, steps_per_chain)
+                    u_a = u_3d[:, :t_end_a, :].reshape(-1, d)
+                    y_a = y_2d[:, :t_end_a].ravel()
+                    u_b = u_3d[:, t_start_b:, :].reshape(-1, d)
+                    y_b = y_2d[:, t_start_b:].ravel()
+                    if len(u_a) >= min_fit and len(u_b) >= min_fit:
+                        return "cross_fit_blocks", [
+                            (u_a, u_b, y_b, n_chains),
+                            (u_b, u_a, y_a, n_chains),
+                        ]
+            if steps_per_chain >= 2:
+                c_a = n_chains // 2
+                c_b = n_chains - c_a
+                u_3d = u_arr.reshape(n_chains, steps_per_chain, d)
+                y_2d = y_arr.reshape(n_chains, steps_per_chain)
+                u_a = u_3d[:c_a].reshape(-1, d)
+                y_a = y_2d[:c_a].ravel()
+                u_b = u_3d[c_a:].reshape(-1, d)
+                y_b = y_2d[c_a:].ravel()
+                if len(u_a) >= min_fit and len(u_b) >= min_fit:
+                    return "cross_fit_chains", [
+                        (u_a, u_b, y_b, c_b),
+                        (u_b, u_a, y_a, c_a),
+                    ]
+
+        if m >= max(2 * (d + 2), 32):
+            if de_active and m >= 80:
+                guard = max(2, int(round(0.05 * m)))
+                mid = m // 2
+                u_a, y_a = u_arr[: mid - guard], y_arr[: mid - guard]
+                u_b, y_b = u_arr[mid + guard :], y_arr[mid + guard :]
+                if len(u_a) >= min_fit and len(u_b) >= min_fit:
+                    return "cross_fit_blocks", [
+                        (u_a, u_b, y_b, 1),
+                        (u_b, u_a, y_a, 1),
+                    ]
+            mid = m // 2
+            u_a, y_a = u_arr[:mid], y_arr[:mid]
+            u_b, y_b = u_arr[mid:], y_arr[mid:]
+            return "cross_fit_split", [
+                (u_a, u_b, y_b, 1),
+                (u_b, u_a, y_a, 1),
+            ]
+
+        if len(getattr(self, "history", ())) > 0:
+            last_entry = self.history[-1]
+            # Only use history[-1] when it comes from an adapted posterior step
+            # (iteration >= 1), never raw uniform initialization (iteration == 0).
+            if int(last_entry.get("iteration", 0)) >= 1:
+                hist_u = np.asarray(last_entry["samples"], dtype=float)
+                if hist_u.ndim == 1:
+                    hist_u = hist_u[:, np.newaxis]
+                if len(hist_u) >= min_fit:
+                    is_same = hist_u.shape == u_arr.shape and np.array_equal(
+                        hist_u, u_arr
+                    )
+                    if not is_same:
+                        # Guard against unconverged adaptation ensembles (e.g. high-D
+                        # hitting max_iters) whose scale mismatch would distort T-RIS/Bridge.
+                        std_hist = np.std(hist_u, axis=0)
+                        std_arr = np.std(u_arr, axis=0)
+                        mean_shift = float(
+                            np.max(
+                                np.abs(np.mean(hist_u, axis=0) - np.mean(u_arr, axis=0))
+                                / (std_arr + 1e-4)
+                            )
+                        )
+                        scale_ratio = float(
+                            np.max(
+                                np.maximum(
+                                    (std_hist + 1e-4) / (std_arr + 1e-4),
+                                    (std_arr + 1e-4) / (std_hist + 1e-4),
+                                )
+                            )
+                        )
+                        if mean_shift <= 1.5 and scale_ratio <= 1.5:
+                            return "adaptation_pool", [(hist_u, u_arr, y_arr, n_chains)]
+
+        return "in_sample_fallback", [(u_arr, u_arr, y_arr, n_chains)]
+
+    def _get_detected_modes(self):
+        """Return list of detected mode centers in [0, 1]^N if multimodal (K >= 2)."""
+        mm = getattr(self, "last_multimodality_info", None)
+        if mm is None and not getattr(self.surrogate, "is_normalized_density", False):
+            # Lazily probe the frozen surrogate (zero extra target evaluations) so
+            # multimodal envelopes activate regardless of numeric vs "auto" de_jump_prob.
+            try:
+                mm = self.assess_multimodality()
+            except Exception:
+                mm = {"is_multimodal": False, "modes": []}
+            self.last_multimodality_info = mm
+        if not isinstance(mm, dict) or not mm.get("is_multimodal", False):
+            return []
+        modes = mm.get("modes") or []
+        if len(modes) < 2:
+            return []
+        arr = [np.asarray(m, dtype=float).ravel() for m in modes]
+        return [m for m in arr if len(m) == self.dimension and np.all(np.isfinite(m))]
+
+    def _fit_logit_gmm(self, u_fit, modes_u, n_em=15, inflate=1.2):
+        """
+        Lightweight EM Gaussian mixture in logit space initialized at detected
+        modes. Falls back to single-component (K=1) if clusters collapse.
+
+        Returns:
+            list of (log_pi, mu_z, l_chol, logdet_z) tuples with sum(exp(log_pi)) == 1.
+        """
+        m_fit, d = u_fit.shape
+        u_clip = np.clip(u_fit, 1e-9, 1.0 - 1e-9)
+        z = np.log(u_clip) - np.log1p(-u_clip)
+
+        def _single_comp():
+            mu_z = np.mean(z, axis=0)
+            if m_fit <= d + 1:
+                cov_z = np.diag(np.var(z, axis=0) + 0.1)
+            elif d == 1:
+                cov_z = np.array([[float(np.var(z[:, 0], ddof=1)) + 1e-4]])
+            else:
+                cov_z = np.cov(z, rowvar=False) + 1e-4 * np.eye(d)
+            l_z = self._safe_cholesky_factor(inflate * cov_z, base_jitter=1e-6)
+            logdet_z = float(2.0 * np.sum(np.log(np.diag(l_z))))
+            return [(0.0, mu_z, l_z, logdet_z)]
+
+        if len(modes_u) < 2 or m_fit < 2 * max(d + 2, 16):
+            return _single_comp()
+
+        m_clip = np.clip(np.asarray(modes_u, dtype=float), 1e-6, 1.0 - 1e-6)
+        mus = np.log(m_clip) - np.log1p(-m_clip)
+        k = len(mus)
+        eye_d = np.eye(d, dtype=float)
+        base_var = np.maximum(np.var(z, axis=0), 1e-3)
+        covs = [np.diag(base_var) for _ in range(k)]
+        log_pis = np.full(k, -math.log(k), dtype=float)
+
+        for _ in range(n_em):
+            log_resp = np.empty((m_fit, k), dtype=float)
+            valid_em = True
+            for c in range(k):
+                l_c = self._safe_cholesky_factor(covs[c], base_jitter=1e-4)
+                logdet_c = float(2.0 * np.sum(np.log(np.diag(l_c))))
+                diff_c = z - mus[c]
+                w_c = cho_solve((l_c, True), diff_c.T, check_finite=False).T
+                quad_c = np.sum(diff_c * w_c, axis=1)
+                log_resp[:, c] = log_pis[c] - 0.5 * (
+                    d * math.log(2.0 * math.pi) + logdet_c + quad_c
+                )
+            log_norm = logsumexp(log_resp, axis=1, keepdims=True)
+            resp = np.exp(log_resp - log_norm)
+            nk = np.sum(resp, axis=0)
+
+            keep = nk >= max(float(d + 2), 8.0)
+            if int(np.sum(keep)) < 2:
+                return _single_comp()
+            if not np.all(keep):
+                resp = resp[:, keep]
+                resp /= np.maximum(np.sum(resp, axis=1, keepdims=True), 1e-300)
+                nk = np.sum(resp, axis=0)
+                k = resp.shape[1]
+                mus = mus[keep]
+                covs = [covs[i] for i, flag in enumerate(keep) if flag]
+
+            log_pis = np.log(nk / float(m_fit))
+            for c in range(k):
+                w = resp[:, c]
+                mu_c = (w @ z) / nk[c]
+                diff_c = z - mu_c
+                cov_c = ((diff_c * w[:, None]).T @ diff_c) / nk[c] + 1e-3 * eye_d
+                if not (np.all(np.isfinite(mu_c)) and np.all(np.isfinite(cov_c))):
+                    valid_em = False
+                    break
+                mus[c] = mu_c
+                covs[c] = cov_c
+            if not valid_em:
+                return _single_comp()
+
+        comps = []
+        for c in range(k):
+            l_c = self._safe_cholesky_factor(inflate * covs[c], base_jitter=1e-5)
+            logdet_c = float(2.0 * np.sum(np.log(np.diag(l_c))))
+            comps.append((float(log_pis[c]), mus[c], l_c, logdet_c))
+        # Ensure exact normalization of mixture weights
+        lse_pi = float(logsumexp([c[0] for c in comps]))
+        return [(c[0] - lse_pi, c[1], c[2], c[3]) for c in comps]
+
     def _estimate_evidence_truncated_ris(
-        self, u_arr, y_arr, n_chains, hpd_fraction=0.80, n_mc=8192, seed=None
+        self,
+        u_arr,
+        y_arr,
+        n_chains,
+        hpd_fraction=0.80,
+        n_mc=8192,
+        seed=None,
+        fit_samples=None,
+        cross_fit=True,
     ):
         """
         Bounded Truncated Reverse Importance Sampling (Robert & Wraith, 2009)
         on an empirical posterior HPD Mahalanobis ellipsoid A_alpha intersect [0, 1]^N.
 
-        Because A_alpha lies inside the sampled posterior bulk where exp(-L(u)) is
-        bounded above, importance weights are deterministically bounded and finite
-        variance is guaranteed even when the surrogate extrapolates poorly in tails.
+        Fits the ellipsoid strictly out-of-sample (via explicit `fit_samples`,
+        converged adaptation pool, or 2-fold chain-level cross-fitting) to avoid
+        O(N / M_eff) in-sample overfitting bias.
         """
         from .utils import chain_aware_iact, psis_smooth_log_weights, weight_ess
 
-        m, d = u_arr.shape
+        m_total, d = u_arr.shape
         alpha_cov = float(np.clip(hpd_fraction, 0.2, 0.98))
-
-        mu_hat = np.mean(u_arr, axis=0)
-        if m <= d + 1:
-            var_diag = np.var(u_arr, axis=0) + 1e-4
-            cov_hat = np.diag(var_diag)
-        elif d == 1:
-            cov_hat = np.array([[float(np.var(u_arr[:, 0], ddof=1)) + 1e-10]])
-        else:
-            cov_hat = np.cov(u_arr, rowvar=False) + 1e-8 * np.eye(d)
-
-        l_chol = np.linalg.cholesky(cov_hat)
-        inv_cov = np.linalg.inv(cov_hat)
-        logdet_cov = float(2.0 * np.sum(np.log(np.diag(l_chol))))
-
-        diff = u_arr - mu_hat
-        d2 = np.einsum("...i,ij,...j->...", diff, inv_cov, diff)
-        r2_thr = float(np.quantile(d2, alpha_cov))
-        r_thr = math.sqrt(max(r2_thr, 1e-12))
-
-        in_ell = d2 <= r2_thr
-        if not np.any(in_ell):
-            in_ell[np.argmin(d2)] = True
-
         is_flow = bool(getattr(self.surrogate, "is_normalized_density", False))
         has_res_basis = getattr(self.surrogate, "residual_surrogate", None) is not None
 
-        used_flow_mc = False
-        if is_flow:
-            u_mc = self.surrogate.sample(n_mc, seed=seed)
-            diff_mc = u_mc - mu_hat
-            d2_mc = np.einsum("...i,ij,...j->...", diff_mc, inv_cov, diff_mc)
-            in_ell_mc = d2_mc <= r2_thr
-            if np.any(in_ell_mc):
-                used_flow_mc = True
-                if has_res_basis:
-                    res_mc = self.surrogate.evaluate_residual(u_mc[in_ell_mc])
-                    log_z_surr_trunc = float(logsumexp(res_mc) - math.log(len(u_mc)))
-                    y_surr_in = self.surrogate.evaluate(u_arr[in_ell])
-                else:
-                    log_z_surr_trunc = float(
-                        math.log(float(np.sum(in_ell_mc)) / float(len(u_mc)))
-                    )
-                    y_surr_in = self.surrogate.log_prob(u_arr[in_ell])
-
-        if not used_flow_mc:
-            log_vol_ell = (
-                0.5 * d * math.log(math.pi)
-                - math.lgamma(0.5 * d + 1.0)
-                + 0.5 * logdet_cov
-                + d * math.log(r_thr)
+        if cross_fit or fit_samples is not None:
+            fit_mode, folds = self._split_evidence_folds(
+                u_arr, y_arr, n_chains, fit_samples=fit_samples
             )
-
-            # Deterministic Sobol QMC integration of exp(L_tilde(u)) * 1_{[0,1]^d}(u) over ellipsoid
-            from scipy.stats import norm, qmc
-
-            m_qmc = max(9, int(np.ceil(np.log2(max(512, n_mc)))))
-            if d == 1:
-                u_sob = qmc.Sobol(d=1, scramble=False).random_base2(m=m_qmc)
-                ball_pts = 2.0 * u_sob - 1.0
-            else:
-                u_sob_ext = qmc.Sobol(d=d + 1, scramble=False).random_base2(m=m_qmc)
-                z_dir = norm.ppf(np.clip(u_sob_ext[:, :d], 1e-7, 1.0 - 1e-7))
-                norms = np.maximum(np.linalg.norm(z_dir, axis=1, keepdims=True), 1e-12)
-                radii = np.power(u_sob_ext[:, d : d + 1], 1.0 / d)
-                ball_pts = (z_dir / norms) * radii
-
-            ell_pts = mu_hat + r_thr * (ball_pts @ l_chol.T)
-            in_box = np.all((ell_pts >= 0.0) & (ell_pts <= 1.0), axis=1)
-            if not np.any(in_box):
-                raise RuntimeError(
-                    "Truncated RIS ellipsoid has zero intersection with [0, 1]^N."
-                )
-
-            if is_flow and not has_res_basis:
-                y_surr_ell = self.surrogate.log_prob(ell_pts[in_box])
-                y_surr_in = self.surrogate.log_prob(u_arr[in_ell])
-            else:
-                y_surr_ell = self.surrogate.evaluate(ell_pts[in_box])
-                y_surr_in = self.surrogate.evaluate(u_arr[in_ell])
-            log_z_surr_trunc = float(
-                log_vol_ell + logsumexp(y_surr_ell) - math.log(len(ell_pts))
-            )
-
-        lw_in = y_surr_in - y_arr[in_ell]
-        log_mean_w = float(logsumexp(lw_in) - math.log(m))
-        log_z = float(log_z_surr_trunc - log_mean_w)
-
-        # Normalized indicator-weighted sequence (0 outside A_alpha) has mean 1.0
-        norm_w_full = np.zeros(m, dtype=float)
-        norm_w_full[in_ell] = np.exp(lw_in - log_mean_w)
-
-        iact_w = chain_aware_iact(norm_w_full, n_chains=n_chains)
-        if m > 1:
-            rel_std = float(np.std(norm_w_full, ddof=1))
-            log_z_err = float(rel_std * math.sqrt(iact_w / m))
         else:
-            log_z_err = 0.0
+            fit_mode, folds = "in_sample", [(u_arr, u_arr, y_arr, n_chains)]
 
-        _, pareto_k = psis_smooth_log_weights(lw_in)
-        ess_w = weight_ess(lw_in)
+        def _eval_single_fold(u_fit, u_eval, y_eval, nc_eval, fold_seed):
+            m_fit = len(u_fit)
+            m_eval = len(u_eval)
+            modes_u = self._get_detected_modes()
 
+            # Build 1 unimodal ellipsoid or K Voronoi-disjoint ellipsoids (if multimodal)
+            ellipsoids = []
+            if len(modes_u) >= 2 and not is_flow and m_fit >= 2 * max(d + 2, 16):
+                mode_mat = np.asarray(modes_u, dtype=float)
+                dists = np.linalg.norm(
+                    u_fit[:, None, :] - mode_mat[None, :, :], axis=-1
+                )
+                assign = np.argmin(dists, axis=1)
+                for c in range(len(modes_u)):
+                    u_c = u_fit[assign == c]
+                    if len(u_c) < max(d + 2, 16):
+                        continue
+                    mu_c = np.mean(u_c, axis=0)
+                    cov_c = (
+                        np.array([[float(np.var(u_c[:, 0], ddof=1)) + 1e-10]])
+                        if d == 1
+                        else np.cov(u_c, rowvar=False) + 1e-6 * np.eye(d)
+                    )
+                    l_c = self._safe_cholesky_factor(cov_c, base_jitter=1e-6)
+                    ld_c = float(2.0 * np.sum(np.log(np.diag(l_c))))
+                    diff_c = u_c - mu_c
+                    w_c = cho_solve((l_c, True), diff_c.T, check_finite=False).T
+                    d2_c = np.sum(diff_c * w_c, axis=1)
+                    r2_c = float(np.quantile(d2_c, alpha_cov))
+                    ellipsoids.append(
+                        (mu_c, l_c, ld_c, r2_c, math.sqrt(max(r2_c, 1e-12)))
+                    )
+
+            def _integrate_ellipsoid_trunc_gauss(
+                mu_c,
+                l_c,
+                ld_c,
+                r2_c,
+                total_n,
+                seed_base,
+                all_ellipsoids=None,
+                cell_idx=None,
+                use_flow_logp=False,
+            ):
+                """
+                Integrate exp(L_tilde(u)) over E_c cap [0, 1]^d (optionally restricted
+                to Voronoi cell `cell_idx`) via R=8 Owen-scrambled Sobol replicates of
+                Truncated-Gaussian Radial Importance Sampling.
+                Returns (log_z_c, qmc_se_c) or (None, 0.0) if zero valid draws.
+                """
+                from scipy.stats import chi2, norm, qmc
+
+                n_rep = 8
+                m_rep = max(6, int(np.ceil(np.log2(max(64, total_n // n_rep)))))
+                n_per = 1 << m_rep
+                p_c = max(float(chi2.cdf(r2_c, df=d)), 1e-12)
+                log_p_c = math.log(p_c)
+                lo_p = min(1e-12, 0.25 * p_c)
+                hi_p = max(lo_p, p_c - 1e-12)
+                log_norm_c = -0.5 * (d * math.log(2.0 * math.pi) + ld_c) - log_p_c
+                b_seed = 42 if seed_base is None else int(seed_base)
+
+                rep_logz = []
+                for r in range(n_rep):
+                    rep_seed = (b_seed + r) % (2**31 - 1)
+                    if d == 1:
+                        u_sob = qmc.Sobol(
+                            d=2, scramble=True, seed=rep_seed
+                        ).random_base2(m=m_rep)
+                        signs = np.where(u_sob[:, 0] < 0.5, -1.0, 1.0)
+                        u_r = np.clip(u_sob[:, 1] * p_c, lo_p, hi_p)
+                        r2_draws = chi2.ppf(u_r, df=1)
+                        ell_pts = mu_c + (signs * np.sqrt(r2_draws))[:, None] * l_c[0, 0]
+                    else:
+                        u_sob = qmc.Sobol(
+                            d=d + 1, scramble=True, seed=rep_seed
+                        ).random_base2(m=m_rep)
+                        z_dir = norm.ppf(np.clip(u_sob[:, :d], 1e-7, 1.0 - 1e-7))
+                        norms = np.maximum(
+                            np.linalg.norm(z_dir, axis=1, keepdims=True), 1e-12
+                        )
+                        u_r = np.clip(u_sob[:, d] * p_c, lo_p, hi_p)
+                        r2_draws = chi2.ppf(u_r, df=d)
+                        ell_pts = (
+                            mu_c
+                            + ((z_dir / norms) * np.sqrt(r2_draws)[:, None]) @ l_c.T
+                        )
+
+                    in_box = np.all((ell_pts >= 0.0) & (ell_pts <= 1.0), axis=1)
+                    if not np.any(in_box):
+                        continue
+                    pts_kept = ell_pts[in_box]
+                    r2_kept = r2_draws[in_box]
+
+                    if all_ellipsoids is not None and cell_idx is not None:
+                        k_all = len(all_ellipsoids)
+                        d2_b = np.empty((len(pts_kept), k_all), dtype=float)
+                        for c2, (mu_2, l_2, _, _, _) in enumerate(all_ellipsoids):
+                            d2_v = pts_kept - mu_2
+                            w_v = cho_solve((l_2, True), d2_v.T, check_finite=False).T
+                            d2_b[:, c2] = np.sum(d2_v * w_v, axis=1)
+                        own_mask = np.argmin(d2_b, axis=1) == cell_idx
+                        if not np.any(own_mask):
+                            continue
+                        pts_kept = pts_kept[own_mask]
+                        r2_kept = r2_kept[own_mask]
+
+                    log_q = log_norm_c - 0.5 * r2_kept
+                    if use_flow_logp:
+                        y_ell = self.surrogate.log_prob(pts_kept)
+                    else:
+                        y_ell = self.surrogate.evaluate(pts_kept)
+                    rep_logz.append(float(logsumexp(y_ell - log_q) - math.log(n_per)))
+
+                if not rep_logz:
+                    return None, 0.0
+                rep_arr = np.asarray(rep_logz, dtype=float)
+                log_z_c = float(logsumexp(rep_arr) - math.log(n_rep))
+                se_c = (
+                    float(np.std(rep_arr, ddof=1) / math.sqrt(len(rep_arr)))
+                    if len(rep_arr) > 1
+                    else 0.0
+                )
+                return log_z_c, se_c
+
+            qmc_se = 0.0
+            if len(ellipsoids) >= 2:
+                # Strict Voronoi-disjoint multi-ellipsoid membership (zero double-counting)
+                k_ell = len(ellipsoids)
+                d2_eval_mat = np.empty((m_eval, k_ell), dtype=float)
+                r2_vec = np.empty(k_ell, dtype=float)
+                for c, (mu_c, l_c, _, r2_c, _) in enumerate(ellipsoids):
+                    de = u_eval - mu_c
+                    we = cho_solve((l_c, True), de.T, check_finite=False).T
+                    d2_eval_mat[:, c] = np.sum(de * we, axis=1)
+                    r2_vec[c] = r2_c
+                best_eval = np.argmin(d2_eval_mat, axis=1)
+                in_ell = d2_eval_mat[np.arange(m_eval), best_eval] <= r2_vec[best_eval]
+                if not np.any(in_ell):
+                    flat_min = np.argmin(np.min(d2_eval_mat, axis=1))
+                    in_ell[flat_min] = True
+
+                log_z_parts = []
+                se_parts = []
+                per_cell_n = max(512, int(n_mc) // k_ell)
+                for c, (mu_c, l_c, ld_c, r2_c, _) in enumerate(ellipsoids):
+                    cell_seed = (
+                        None if fold_seed is None else int(fold_seed) + 1009 * c
+                    )
+                    lz_c, se_c = _integrate_ellipsoid_trunc_gauss(
+                        mu_c,
+                        l_c,
+                        ld_c,
+                        r2_c,
+                        per_cell_n,
+                        cell_seed,
+                        all_ellipsoids=ellipsoids,
+                        cell_idx=c,
+                        use_flow_logp=False,
+                    )
+                    if lz_c is not None:
+                        log_z_parts.append(lz_c)
+                        se_parts.append(se_c)
+
+                if not log_z_parts:
+                    raise RuntimeError(
+                        "Voronoi multi-ellipsoid T-RIS had zero valid volume."
+                    )
+                log_z_surr_trunc = float(logsumexp(log_z_parts))
+                qmc_se = float(
+                    math.sqrt(
+                        sum(
+                            (math.exp(lz_c - log_z_surr_trunc) * se_c) ** 2
+                            for lz_c, se_c in zip(log_z_parts, se_parts)
+                        )
+                    )
+                )
+                y_surr_in = self.surrogate.evaluate(u_eval[in_ell])
+            else:
+                mu_hat = np.mean(u_fit, axis=0)
+                if m_fit <= d + 1:
+                    var_diag = np.var(u_fit, axis=0) + 1e-4
+                    cov_hat = np.diag(var_diag)
+                elif d == 1:
+                    cov_hat = np.array([[float(np.var(u_fit[:, 0], ddof=1)) + 1e-10]])
+                else:
+                    cov_emp = np.cov(u_fit, rowvar=False)
+                    if d >= 16:
+                        var_diag = np.var(u_fit, axis=0, ddof=1) + 1e-8
+                        shrink = min(0.85, float(d) / max(0.10 * float(m_fit), 1.0))
+                        cov_hat = (
+                            (1.0 - shrink) * cov_emp
+                            + shrink * np.diag(var_diag)
+                            + 1e-8 * np.eye(d)
+                        )
+                    else:
+                        cov_hat = cov_emp + 1e-8 * np.eye(d)
+
+                l_chol = self._safe_cholesky_factor(cov_hat, base_jitter=1e-8)
+                logdet_cov = float(2.0 * np.sum(np.log(np.diag(l_chol))))
+
+                diff_fit = u_fit - mu_hat
+                w_fit = cho_solve((l_chol, True), diff_fit.T, check_finite=False).T
+                d2_fit = np.sum(diff_fit * w_fit, axis=1)
+                r2_thr = float(np.quantile(d2_fit, alpha_cov))
+                if d >= 16:
+                    from scipy.stats import chi2
+
+                    r2_thr = max(r2_thr, float(chi2.ppf(alpha_cov, df=d)))
+
+                diff_eval = u_eval - mu_hat
+                w_eval = cho_solve((l_chol, True), diff_eval.T, check_finite=False).T
+                d2_eval = np.sum(diff_eval * w_eval, axis=1)
+                in_ell = d2_eval <= r2_thr
+                if not np.any(in_ell):
+                    in_ell[np.argmin(d2_eval)] = True
+
+                used_flow_mc = False
+                if is_flow:
+                    u_mc = self.surrogate.sample(n_mc, seed=fold_seed)
+                    diff_mc = u_mc - mu_hat
+                    w_mc = cho_solve((l_chol, True), diff_mc.T, check_finite=False).T
+                    d2_mc = np.sum(diff_mc * w_mc, axis=1)
+                    in_ell_mc = d2_mc <= r2_thr
+                    if np.any(in_ell_mc):
+                        used_flow_mc = True
+                        if has_res_basis:
+                            res_mc = self.surrogate.evaluate_residual(u_mc[in_ell_mc])
+                            log_z_surr_trunc = float(
+                                logsumexp(res_mc) - math.log(len(u_mc))
+                            )
+                            y_surr_in = self.surrogate.evaluate(u_eval[in_ell])
+                        else:
+                            log_z_surr_trunc = float(
+                                math.log(float(np.sum(in_ell_mc)) / float(len(u_mc)))
+                            )
+                            y_surr_in = self.surrogate.log_prob(u_eval[in_ell])
+
+                if not used_flow_mc:
+                    use_flp = bool(is_flow and not has_res_basis)
+                    lz_trunc, qmc_se = _integrate_ellipsoid_trunc_gauss(
+                        mu_hat,
+                        l_chol,
+                        logdet_cov,
+                        r2_thr,
+                        max(4096, int(n_mc)),
+                        fold_seed,
+                        all_ellipsoids=None,
+                        cell_idx=None,
+                        use_flow_logp=use_flp,
+                    )
+                    if lz_trunc is None:
+                        raise RuntimeError(
+                            "Truncated RIS ellipsoid has zero intersection with [0, 1]^N."
+                        )
+                    log_z_surr_trunc = lz_trunc
+                    if use_flp:
+                        y_surr_in = self.surrogate.log_prob(u_eval[in_ell])
+                    else:
+                        y_surr_in = self.surrogate.evaluate(u_eval[in_ell])
+
+            lw_in = y_surr_in - y_eval[in_ell]
+            log_mean_w = float(logsumexp(lw_in) - math.log(m_eval))
+            log_z_f = float(log_z_surr_trunc - log_mean_w)
+
+            norm_w_full = np.zeros(m_eval, dtype=float)
+            norm_w_full[in_ell] = np.exp(lw_in - log_mean_w)
+
+            iact_w = chain_aware_iact(norm_w_full, n_chains=nc_eval)
+            if m_eval > 1:
+                rel_std = float(np.std(norm_w_full, ddof=1))
+                err_f = float(rel_std * math.sqrt(iact_w / m_eval))
+            else:
+                err_f = 0.0
+            err_f = float(math.sqrt(err_f**2 + qmc_se**2))
+
+            _, pareto_k = psis_smooth_log_weights(lw_in)
+            ess_w = weight_ess(lw_in)
+            return log_z_f, err_f, log_z_surr_trunc, pareto_k, ess_w, iact_w
+
+        if len(folds) == 1:
+            u_fit, u_eval, y_eval, nc_eval = folds[0]
+            log_z, log_z_err, log_z_surr_trunc, pareto_k, ess_w, iact_w = (
+                _eval_single_fold(u_fit, u_eval, y_eval, nc_eval, seed)
+            )
+            diags = {
+                "method": "truncated_ris",
+                "log_z_surrogate": log_z_surr_trunc,
+                "pareto_k": float(pareto_k) if np.isfinite(pareto_k) else 0.0,
+                "ess_weights": float(ess_w),
+                "iact_weights": float(iact_w),
+                "hpd_fraction": alpha_cov,
+                "fit_mode": fit_mode,
+                "n_extra_evals": 0,
+            }
+            return log_z, log_z_err, diags
+
+        fold_rng = np.random.default_rng(seed)
+        f_results = []
+        for u_fit, u_eval, y_eval, nc_eval in folds:
+            f_seed = int(fold_rng.integers(0, 2**31 - 1)) if seed is not None else None
+            f_results.append(_eval_single_fold(u_fit, u_eval, y_eval, nc_eval, f_seed))
+
+        log_z = float(0.5 * (f_results[0][0] + f_results[1][0]))
+        log_z_err = float(0.5 * math.sqrt(f_results[0][1] ** 2 + f_results[1][1] ** 2))
+        log_z_surr_trunc = float(0.5 * (f_results[0][2] + f_results[1][2]))
+        pk_vals = [float(r[3]) for r in f_results if np.isfinite(r[3])]
         diags = {
             "method": "truncated_ris",
             "log_z_surrogate": log_z_surr_trunc,
-            "pareto_k": float(pareto_k) if np.isfinite(pareto_k) else 0.0,
-            "ess_weights": float(ess_w),
-            "iact_weights": float(iact_w),
+            "pareto_k": float(max(pk_vals)) if pk_vals else 0.0,
+            "ess_weights": float(f_results[0][4] + f_results[1][4]),
+            "iact_weights": float(0.5 * (f_results[0][5] + f_results[1][5])),
             "hpd_fraction": alpha_cov,
+            "fit_mode": fit_mode,
             "n_extra_evals": 0,
         }
         return log_z, log_z_err, diags
@@ -2828,6 +4533,8 @@ class Sampler:
         n_jobs=1,
         seed=None,
         pool=None,
+        fit_samples=None,
+        cross_fit=True,
     ):
         """
         Optimal Meng & Wong (1996) Bridge Sampling estimator on [0, 1]^N with
@@ -2837,12 +4544,56 @@ class Sampler:
           1. Custom / zero-extra-eval proposal (`proposal_samples` + `proposal_target_values`,
              or `n_bridge_samples == 0` reusing `history[0]` i.i.d. uniform draws).
           2. Calibrated logit-normal + defensive Uniform([0,1]^N) mixture proposal
-             (`n_bridge_samples > 0`), whose PDF integrates to 1.0 analytically on (0, 1)^N.
+             (`n_bridge_samples > 0`), fitted out-of-sample (external `fit_samples`,
+             adaptation pool, or 2-fold chain-level cross-fitting) to avoid
+             O(N / M_eff) overfitting bias.
         """
         from .utils import chain_aware_iact, weight_ess
 
+        def _solve_meng_wong(y1, lq1, y2, lq2, nc_eval):
+            m1_len = len(y1)
+            m2_len = len(y2)
+            l1 = y1 - lq1
+            l2 = y2 - lq2
+            log_s1 = math.log(m1_len / float(m1_len + m2_len))
+            log_s2 = math.log(m2_len / float(m1_len + m2_len))
+
+            r = float(log_z_surr) if np.isfinite(log_z_surr) else float(np.median(l1))
+            for _ in range(300):
+                log_num_terms = l2 - np.logaddexp(log_s1 + l2, log_s2 + r)
+                log_den_terms = -np.logaddexp(log_s1 + l1, log_s2 + r)
+                r_next = float(
+                    (logsumexp(log_num_terms) - math.log(m2_len))
+                    - (logsumexp(log_den_terms) - math.log(m1_len))
+                )
+                if abs(r_next - r) < 1e-12:
+                    r = r_next
+                    break
+                r = r_next
+
+            f1 = np.exp(-np.logaddexp(log_s1 + (l1 - r), log_s2))
+            f2 = np.exp((l2 - r) - np.logaddexp(log_s1 + (l2 - r), log_s2))
+
+            iact_f1 = chain_aware_iact(f1, n_chains=nc_eval)
+            mean_f1 = max(float(np.mean(f1)), 1e-300)
+            mean_f2 = max(float(np.mean(f2)), 1e-300)
+            var_term_1 = (
+                (iact_f1 / m1_len) * (float(np.var(f1, ddof=1)) / (mean_f1 * mean_f1))
+                if m1_len > 1
+                else 0.0
+            )
+            var_term_2 = (
+                (1.0 / m2_len) * (float(np.var(f2, ddof=1)) / (mean_f2 * mean_f2))
+                if m2_len > 1
+                else 0.0
+            )
+            err = float(math.sqrt(max(0.0, var_term_1 + var_term_2)))
+            ess_w = float(weight_ess(np.log(np.maximum(f2, 1e-300))))
+            return float(r), err, ess_w, float(iact_f1)
+
         m1, d = u_arr.shape
         n_extra_evals = 0
+        fit_mode = "custom"
 
         if proposal_samples is not None and proposal_target_values is not None:
             u2 = np.asarray(proposal_samples, dtype=float)
@@ -2856,7 +4607,6 @@ class Sampler:
                     "proposal_samples and proposal_target_values must be non-empty and match in length."
                 )
             if proposal_log_prob is None:
-                # Default to Uniform([0, 1]^N): log q(u) == 0.0
                 lq1 = np.zeros(m1, dtype=float)
                 lq2 = np.zeros(len(u2), dtype=float)
             elif callable(proposal_log_prob):
@@ -2866,8 +4616,11 @@ class Sampler:
                 raise TypeError(
                     "proposal_log_prob must be None (Uniform) or a callable log_q(u)."
                 )
+            r, log_z_err, ess_w, iact_f1 = _solve_meng_wong(
+                y_arr, lq1, y2, lq2, n_chains
+            )
         elif n_bridge_samples is not None and int(n_bridge_samples) == 0:
-            # Strictly zero extra target evaluations: reuse iteration-0 i.i.d. Uniform([0,1]^N) draws
+            fit_mode = "uniform_history"
             if len(self.history) == 0:
                 raise ValueError(
                     "n_bridge_samples=0 requires non-empty sampler.history (i.i.d. uniform draws) "
@@ -2879,6 +4632,9 @@ class Sampler:
             y2 = np.asarray(self.history[0]["target_values"], dtype=float).ravel()
             lq1 = np.zeros(m1, dtype=float)
             lq2 = np.zeros(len(u2), dtype=float)
+            r, log_z_err, ess_w, iact_f1 = _solve_meng_wong(
+                y_arr, lq1, y2, lq2, n_chains
+            )
         else:
             m2 = (
                 min(max(256, m1 // 2), 1024)
@@ -2888,114 +4644,125 @@ class Sampler:
             beta_unif = 0.10
             rng = np.random.default_rng(seed)
 
-            if getattr(self.surrogate, "is_normalized_density", False):
-                # Flow-preconditioned defensive proposal mixture on [0, 1]^N
-                n_unif = max(2, int(round(beta_unif * m2)))
-                n_flow = m2 - n_unif
-                flow_seed = int(rng.integers(0, 2**31 - 1))
-                u2_flow = self.surrogate.sample(n_flow, seed=flow_seed)
-                u2_unif = rng.uniform(1e-8, 1.0 - 1e-8, size=(n_unif, d))
-                u2 = np.vstack([u2_flow, u2_unif])
-
-                def _eval_log_q(u_pts):
-                    return np.logaddexp(
-                        math.log(1.0 - beta_unif) + self.surrogate.log_prob(u_pts),
-                        math.log(beta_unif),
+            def _eval_batch(u_pts, active_pool):
+                if active_pool is not None:
+                    return self._evaluate_target_batch(
+                        u_pts, n_jobs=n_jobs, pool=active_pool
                     )
+                return self._evaluate_target_batch(u_pts, n_jobs=1, pool=None)
 
-            else:
-                # Active calibrated logit-normal + defensive Uniform([0,1]^N) mixture
-                u_clip = np.clip(u_arr, 1e-9, 1.0 - 1e-9)
-                z1 = np.log(u_clip) - np.log1p(-u_clip)
-                mu_z = np.mean(z1, axis=0)
-                if m1 <= d + 1:
-                    cov_z = np.diag(np.var(z1, axis=0) + 0.1)
-                elif d == 1:
-                    cov_z = np.array([[float(np.var(z1[:, 0], ddof=1)) + 1e-4]])
-                else:
-                    cov_z = np.cov(z1, rowvar=False) + 1e-4 * np.eye(d)
-                # Slightly inflate proposal covariance (1.2x) for robust tail coverage
-                cov_z = 1.2 * cov_z
-                l_z = np.linalg.cholesky(cov_z)
-                inv_cov_z = np.linalg.inv(cov_z)
-                logdet_z = float(2.0 * np.sum(np.log(np.diag(l_z))))
-
-                def _eval_log_q(u_pts):
-                    uc = np.clip(u_pts, 1e-12, 1.0 - 1e-12)
-                    z = np.log(uc) - np.log1p(-uc)
-                    diff_z = z - mu_z
-                    quad_z = np.einsum("...i,ij,...j->...", diff_z, inv_cov_z, diff_z)
-                    lp_z = -0.5 * (d * math.log(2.0 * math.pi) + logdet_z + quad_z)
-                    ljac = -np.sum(np.log(uc) + np.log1p(-uc), axis=-1)
-                    return np.logaddexp(
-                        math.log(1.0 - beta_unif) + lp_z + ljac, math.log(beta_unif)
-                    )
-
-                n_unif = max(2, int(round(beta_unif * m2)))
-                n_logit = m2 - n_unif
-                z_draws = mu_z + rng.normal(size=(n_logit, d)) @ l_z.T
-                u2_logit = 1.0 / (1.0 + np.exp(-np.clip(z_draws, -30.0, 30.0)))
-                u2_unif = rng.uniform(1e-9, 1.0 - 1e-9, size=(n_unif, d))
-                u2 = np.vstack([u2_logit, u2_unif])
-
-            if pool is not None:
-                y2 = self._evaluate_target_batch(u2, n_jobs=n_jobs, pool=pool)
-            elif n_jobs > 1:
-                with self.parallel_pool(n_jobs) as bridge_pool:
-                    y2 = self._evaluate_target_batch(
-                        u2, n_jobs=n_jobs, pool=bridge_pool
-                    )
-            else:
-                y2 = self._evaluate_target_batch(u2, n_jobs=1, pool=None)
-            n_extra_evals = int(len(u2))
-            lq1 = _eval_log_q(u_arr)
-            lq2 = _eval_log_q(u2)
-
-        m2_len = len(u2)
-        l1 = y_arr - lq1
-        l2 = y2 - lq2
-
-        log_s1 = math.log(m1 / float(m1 + m2_len))
-        log_s2 = math.log(m2_len / float(m1 + m2_len))
-
-        r = float(log_z_surr) if np.isfinite(log_z_surr) else float(np.median(l1))
-        for _ in range(300):
-            log_num_terms = l2 - np.logaddexp(log_s1 + l2, log_s2 + r)
-            log_den_terms = -np.logaddexp(log_s1 + l1, log_s2 + r)
-            r_next = float(
-                (logsumexp(log_num_terms) - math.log(m2_len))
-                - (logsumexp(log_den_terms) - math.log(m1))
+            pool_ctx = (
+                nullcontext(pool)
+                if pool is not None
+                else (self.parallel_pool(n_jobs) if n_jobs > 1 else nullcontext(None))
             )
-            if abs(r_next - r) < 1e-12:
-                r = r_next
-                break
-            r = r_next
 
-        # Frühwirth-Schnatter (2004) relative MSE of optimal bridge estimator
-        f1 = np.exp(-np.logaddexp(log_s1 + (l1 - r), log_s2))
-        f2 = np.exp((l2 - r) - np.logaddexp(log_s1 + (l2 - r), log_s2))
+            with pool_ctx as active_pool:
+                if getattr(self.surrogate, "is_normalized_density", False):
+                    fit_mode = "flow"
+                    n_unif = max(2, int(round(beta_unif * m2)))
+                    n_flow = m2 - n_unif
+                    flow_seed = int(rng.integers(0, 2**31 - 1))
+                    u2_flow = self.surrogate.sample(n_flow, seed=flow_seed)
+                    u2_unif = rng.uniform(1e-8, 1.0 - 1e-8, size=(n_unif, d))
+                    u2 = np.vstack([u2_flow, u2_unif])
 
-        iact_f1 = chain_aware_iact(f1, n_chains=n_chains)
-        mean_f1 = max(float(np.mean(f1)), 1e-300)
-        mean_f2 = max(float(np.mean(f2)), 1e-300)
-        var_term_1 = (
-            (iact_f1 / m1) * (float(np.var(f1, ddof=1)) / (mean_f1 * mean_f1))
-            if m1 > 1
-            else 0.0
-        )
-        var_term_2 = (
-            (1.0 / m2_len) * (float(np.var(f2, ddof=1)) / (mean_f2 * mean_f2))
-            if m2_len > 1
-            else 0.0
-        )
-        log_z_err = float(math.sqrt(max(0.0, var_term_1 + var_term_2)))
+                    def _eval_log_q_flow(u_pts):
+                        return np.logaddexp(
+                            math.log(1.0 - beta_unif) + self.surrogate.log_prob(u_pts),
+                            math.log(beta_unif),
+                        )
+
+                    y2 = _eval_batch(u2, active_pool)
+                    n_extra_evals = int(len(u2))
+                    lq1 = _eval_log_q_flow(u_arr)
+                    lq2 = _eval_log_q_flow(u2)
+                    r, log_z_err, ess_w, iact_f1 = _solve_meng_wong(
+                        y_arr, lq1, y2, lq2, n_chains
+                    )
+                else:
+                    if cross_fit or fit_samples is not None:
+                        fit_mode, folds = self._split_evidence_folds(
+                            u_arr, y_arr, n_chains, fit_samples=fit_samples
+                        )
+                    else:
+                        fit_mode, folds = "in_sample", [(u_arr, u_arr, y_arr, n_chains)]
+
+                    def _run_logit_normal_fold(u_fit, u_eval, y_eval, nc_eval, m2_fold):
+                        modes_u = self._get_detected_modes()
+                        gmm_comps = self._fit_logit_gmm(u_fit, modes_u, inflate=1.2)
+                        k_gmm = len(gmm_comps)
+
+                        def _eval_log_q(u_pts):
+                            uc = np.clip(u_pts, 1e-12, 1.0 - 1e-12)
+                            z = np.log(uc) - np.log1p(-uc)
+                            log_terms = np.empty((len(uc), k_gmm), dtype=float)
+                            for c, (lpi_c, mu_c, l_c, ld_c) in enumerate(gmm_comps):
+                                diff_c = z - mu_c
+                                w_c = cho_solve(
+                                    (l_c, True), diff_c.T, check_finite=False
+                                ).T
+                                quad_c = np.sum(diff_c * w_c, axis=1)
+                                log_terms[:, c] = lpi_c - 0.5 * (
+                                    d * math.log(2.0 * math.pi) + ld_c + quad_c
+                                )
+                            lp_z = logsumexp(log_terms, axis=1)
+                            ljac = -np.sum(np.log(uc) + np.log1p(-uc), axis=-1)
+                            return np.logaddexp(
+                                math.log(1.0 - beta_unif) + lp_z + ljac,
+                                math.log(beta_unif),
+                            )
+
+                        n_unif = max(2, int(round(beta_unif * m2_fold)))
+                        n_logit = max(1, m2_fold - n_unif)
+                        pis = np.array([math.exp(c[0]) for c in gmm_comps], dtype=float)
+                        pis /= np.sum(pis)
+                        comp_ids = rng.choice(k_gmm, size=n_logit, p=pis)
+                        z_draws = np.empty((n_logit, d), dtype=float)
+                        for c, (_, mu_c, l_c, _) in enumerate(gmm_comps):
+                            mask_c = comp_ids == c
+                            n_c = int(np.sum(mask_c))
+                            if n_c > 0:
+                                z_draws[mask_c] = (
+                                    mu_c + rng.normal(size=(n_c, d)) @ l_c.T
+                                )
+                        u2_logit = 1.0 / (1.0 + np.exp(-np.clip(z_draws, -30.0, 30.0)))
+                        u2_unif = rng.uniform(1e-9, 1.0 - 1e-9, size=(n_unif, d))
+                        u2_f = np.vstack([u2_logit, u2_unif])
+
+                        y2_f = _eval_batch(u2_f, active_pool)
+                        lq1_f = _eval_log_q(u_eval)
+                        lq2_f = _eval_log_q(u2_f)
+                        r_f, err_f, ess_f, iact_f = _solve_meng_wong(
+                            y_eval, lq1_f, y2_f, lq2_f, nc_eval
+                        )
+                        return r_f, err_f, ess_f, iact_f, int(len(u2_f))
+
+                    if len(folds) == 1:
+                        u_fit, u_eval, y_eval, nc_eval = folds[0]
+                        r, log_z_err, ess_w, iact_f1, n_extra_evals = (
+                            _run_logit_normal_fold(u_fit, u_eval, y_eval, nc_eval, m2)
+                        )
+                    else:
+                        m2_a = max(8, m2 // 2)
+                        m2_b = max(8, m2 - m2_a)
+                        res_a = _run_logit_normal_fold(*folds[0], m2_a)
+                        res_b = _run_logit_normal_fold(*folds[1], m2_b)
+                        r = float(0.5 * (res_a[0] + res_b[0]))
+                        log_z_err = float(
+                            0.5 * math.sqrt(res_a[1] ** 2 + res_b[1] ** 2)
+                        )
+                        ess_w = float(res_a[2] + res_b[2])
+                        iact_f1 = float(0.5 * (res_a[3] + res_b[3]))
+                        n_extra_evals = int(res_a[4] + res_b[4])
 
         diags = {
             "method": "bridge",
             "log_z_surrogate": log_z_surr,
             "pareto_k": 0.0,  # Bridge scores f1, f2 are deterministically bounded in [0, 1/s_k]
-            "ess_weights": float(weight_ess(np.log(np.maximum(f2, 1e-300)))),
+            "ess_weights": float(ess_w),
             "iact_weights": float(iact_f1),
+            "fit_mode": fit_mode,
             "n_extra_evals": n_extra_evals,
         }
         return float(r), log_z_err, diags
@@ -3178,11 +4945,12 @@ class Sampler:
             "bridge",
             "forward_is",
             "surrogate",
+            "auto",
         }
         if method_lower not in valid_methods:
             raise ValueError(
                 f"Unknown evidence estimation method '{method}'. Choose from "
-                "'ris', 'psis_ris', 'truncated_ris', 'bridge', 'forward_is', or 'surrogate'."
+                "'ris', 'psis_ris', 'truncated_ris', 'bridge', 'forward_is', 'surrogate', or 'auto'."
             )
 
         try:
@@ -3276,6 +5044,90 @@ class Sampler:
             raise ValueError(
                 "samples and target_values must be non-empty and have matching lengths."
             )
+
+        if method_lower == "auto":
+            lz_psis, err_psis, diag_psis = self.estimate_evidence(
+                samples=u_raw,
+                target_values=y_arr,
+                method="psis_ris",
+                surrogate_method=surrogate_method,
+                return_diagnostics=True,
+                n_qmc_replicates=n_qmc_replicates,
+                qmc_seed=qmc_seed,
+            )
+            pareto_k = float(diag_psis.get("pareto_k", np.nan))
+            ess_w = float(diag_psis.get("ess_weights", 0.0))
+            qmc_err = float(diag_psis.get("log_z_surrogate_err", 0.0))
+            m_eval = len(u_arr)
+
+            reasons = []
+            if not (math.isfinite(lz_psis) and math.isfinite(err_psis)):
+                reasons.append("non-finite psis_ris estimate")
+            if math.isfinite(pareto_k) and pareto_k >= 0.7:
+                reasons.append(f"pareto_k={pareto_k:.3f} >= 0.7")
+            ess_thresh = max(20.0, 0.01 * m_eval)
+            if not math.isfinite(ess_w) or ess_w < ess_thresh:
+                reasons.append(f"ess_weights={ess_w:.1f} < {ess_thresh:.1f}")
+            if not math.isfinite(qmc_err) or qmc_err >= 0.5:
+                reasons.append(f"log_z_surrogate_err={qmc_err:.3f} >= 0.5")
+
+            if not reasons:
+                diag_auto = dict(diag_psis)
+                diag_auto["method"] = "auto"
+                diag_auto["selected_method"] = "psis_ris"
+                diag_auto["fallback_reason"] = None
+                diag_auto["psis_pareto_k"] = pareto_k
+                diag_auto["n_extra_evals"] = 0
+                return (
+                    (lz_psis, err_psis, diag_auto)
+                    if return_diagnostics
+                    else (lz_psis, err_psis)
+                )
+
+            fallback_reason = "; ".join(reasons)
+            self._logger.info(
+                "estimate_evidence(method='auto'): falling back from psis_ris to "
+                "truncated_ris (%s).",
+                fallback_reason,
+            )
+            try:
+                trunc_seed = self._resolve_seed(seed)
+                lz_tr, err_tr, diag_tr = self._estimate_evidence_truncated_ris(
+                    u_arr,
+                    y_arr,
+                    n_chains=n_chains,
+                    hpd_fraction=hpd_fraction,
+                    seed=trunc_seed,
+                )
+                diag_tr["surrogate_method"] = surrogate_method
+                diag_tr.setdefault("log_z_surrogate_err", 0.0)
+                diag_tr["method"] = "auto"
+                diag_tr["selected_method"] = "truncated_ris"
+                diag_tr["fallback_reason"] = fallback_reason
+                diag_tr["psis_pareto_k"] = pareto_k
+                diag_tr["n_extra_evals"] = 0
+                return (
+                    (lz_tr, err_tr, diag_tr) if return_diagnostics else (lz_tr, err_tr)
+                )
+            except Exception as exc:
+                self._logger.warning(
+                    "estimate_evidence(method='auto'): truncated_ris fallback failed (%s); "
+                    "returning psis_ris.",
+                    exc,
+                )
+                diag_auto = dict(diag_psis)
+                diag_auto["method"] = "auto"
+                diag_auto["selected_method"] = "psis_ris"
+                diag_auto["fallback_reason"] = (
+                    f"{fallback_reason} (truncated_ris failed: {exc})"
+                )
+                diag_auto["psis_pareto_k"] = pareto_k
+                diag_auto["n_extra_evals"] = 0
+                return (
+                    (lz_psis, err_psis, diag_auto)
+                    if return_diagnostics
+                    else (lz_psis, err_psis)
+                )
 
         if method_lower in {"truncated_ris", "thm"}:
             trunc_seed = self._resolve_seed(seed)
@@ -3419,6 +5271,14 @@ class Sampler:
         de_jump_prob=0.0,
         prod_de_jump_prob=0.0,
         pool=None,
+        adapt_mass_matrix=False,
+        jitter_steps=False,
+        surrogate_clip_range=500.0,
+        bulk_weight_gamma=0.0,
+        max_tree_depth="auto",
+        mass_matrix_type="diagonal",
+        anchor_acquisition="uniform",
+        acquisition_gamma=0.25,
     ):
         """
         Unified entry point for the BASILAR (Bayesian-Aitchisonian Sampler and Integrator with Log-surrogate Adaptive Regression).
@@ -3486,6 +5346,10 @@ class Sampler:
                 hmc_steps=hmc_steps,
                 step_size=step_size,
                 mass_diag=mass_diag,
+                adapt_mass_matrix=adapt_mass_matrix,
+                jitter_steps=jitter_steps,
+                surrogate_clip_range=surrogate_clip_range,
+                bulk_weight_gamma=bulk_weight_gamma,
                 tau_Z=tau_Z,
                 tau_alpha=tau_alpha,
                 tau_R2=tau_R2,
@@ -3515,6 +5379,10 @@ class Sampler:
                 tempering_iters=tempering_iters,
                 de_jump_prob=de_jump_prob,
                 pool=shared_pool,
+                max_tree_depth=max_tree_depth,
+                mass_matrix_type=mass_matrix_type,
+                anchor_acquisition=anchor_acquisition,
+                acquisition_gamma=acquisition_gamma,
             )
 
             # If num_steps is None, preserve backward compatibility and return the history
@@ -3549,4 +5417,9 @@ class Sampler:
                 seed=prod_seed,
                 pool=shared_pool,
                 de_jump_prob=prod_de_jump_prob,
+                jitter_steps=jitter_steps,
+                max_tree_depth=max_tree_depth,
+                mass_matrix_type=mass_matrix_type,
+                anchor_acquisition=anchor_acquisition,
+                acquisition_gamma=acquisition_gamma,
             )

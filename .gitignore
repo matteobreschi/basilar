@@ -43,7 +43,8 @@ htmlcov/
 .ruff_cache/
 vts/
 .ipynb_checkpoints
-tests/outputs
+tests/
+scripts/
 
 # pyenv
 .python-version
