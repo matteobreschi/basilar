@@ -352,6 +352,39 @@ def fista_elastic_net_gram(
     return alpha
 
 
+def compute_blatman_sudret_loo(Phi, y, G, lmbda, weights=None):
+    """
+    Compute the Blatman & Sudret (2011) corrected Leave-One-Out (LOO) mean
+    squared error for weighted/unweighted Ridge regression:
+        eps_LOO^2 = T(M, P) * mean_m ((y_m - y_hat_m) / (1 - h_mm))^2,
+    where T(M, P) = (M / (M - P)) * (1 + P / M). Returns inf if P >= M - 1.
+    """
+    M, P = Phi.shape
+    if P == 0:
+        if weights is not None:
+            w = np.asarray(weights, dtype=float)
+            m_eff = float(np.sum(w))
+            mu = float(np.sum(w * y) / max(m_eff, 1e-15))
+            return float(np.sum(w * ((y - mu) ** 2)) / max(m_eff, 1e-15))
+        return float(np.mean((y - np.mean(y)) ** 2))
+    if P >= M - 1:
+        return float("inf")
+    alpha_sub, _, hat_diag = _solve_weighted_ridge_subset(
+        Phi, y, G, lmbda, weights=weights
+    )
+    residuals = y - Phi @ alpha_sub
+    denom = np.maximum(1.0 - np.minimum(hat_diag, 0.999), 1e-6)
+    loo_terms = (residuals / denom) ** 2
+    if weights is not None:
+        w = np.asarray(weights, dtype=float)
+        m_eff = float(np.sum(w))
+        loo_err = float(np.sum(w * loo_terms) / max(m_eff, 1e-15))
+    else:
+        loo_err = float(np.mean(loo_terms))
+    correction = (float(M) / float(M - P)) * (1.0 + float(P) / float(M))
+    return float(loo_err * correction)
+
+
 def _score_candidate_support(
     Phi,
     y,

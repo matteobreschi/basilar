@@ -398,3 +398,760 @@ def resolve_pool_size(pool, n_jobs=1):
 def pool_map(pool, func, items):
     """Map `func` over `items` across multiprocessing, MPI, or concurrent executors."""
     return list(pool.map(func, items))
+
+
+# =====================================================================
+# Top-level picklable MP / MPI worker kernels
+# =====================================================================
+import math
+import numpy as np
+from .proposal import (
+    DualAveragingAdapter,
+    Proposal,
+    _mh_accept_prob,
+    _mh_accept_prob_batch,
+)
+
+
+def _target_batch_chunk_worker(args):
+    """
+    Chunked worker function for parallel batch target evaluation.
+    Accepts either `u_chunk` (reading cached log_likelihood/prior from _WORKER_STATE)
+    or `(log_likelihood, prior, u_chunk)`.
+    """
+    if isinstance(args, tuple) and len(args) == 3:
+        log_likelihood, prior, u_chunk = args
+    else:
+        log_likelihood = _WORKER_STATE["log_likelihood"]
+        prior = _WORKER_STATE["prior"]
+        u_chunk = args
+    theta_chunk = prior.map_u_to_theta(u_chunk)
+    return [log_likelihood(theta) for theta in theta_chunk]
+
+def _mcmc_adaptation_chunk_worker(args):
+    """
+    Chunked worker for adaptation MCMC steps: sends `(basis, alpha)` or a
+    `surrogate_snapshot` once per worker chunk rather than once per chain,
+    preserving exact per-chain seeds and serial-equivalent execution.
+    """
+    prior_arg, basis_arg, alpha_arg, log_likelihood_arg, chain_specs = args
+    prior = prior_arg if prior_arg is not None else _WORKER_STATE["prior"]
+    if basis_arg is not None:
+        basis = basis_arg
+        alpha = alpha_arg
+    elif alpha_arg is None and _WORKER_STATE.get("surrogate_snapshot") is not None:
+        basis = _WORKER_STATE["surrogate_snapshot"]
+        alpha = None
+    else:
+        basis = _WORKER_STATE["basis"]
+        alpha = alpha_arg if alpha_arg is not None else _WORKER_STATE["alpha"]
+    log_likelihood = (
+        log_likelihood_arg
+        if log_likelihood_arg is not None
+        else _WORKER_STATE["log_likelihood"]
+    )
+    results = []
+    for spec in chain_specs:
+        (
+            chain_id,
+            num_steps,
+            burn_in,
+            thinning,
+            initial_state,
+            method,
+            proposal_std,
+            hmc_steps,
+            step_size,
+            mass_diag,
+            tune,
+            seed,
+            initial_target_value,
+            beta,
+        ) = spec[:14]
+        jitter_steps = bool(spec[14]) if len(spec) >= 15 else False
+        max_tree_depth = (
+            int(spec[15]) if len(spec) >= 16 and spec[15] is not None else 6
+        )
+        inv_mass_matrix = spec[16] if len(spec) >= 17 else None
+        results.append(
+            _mcmc_chain_worker(
+                (
+                    prior,
+                    basis,
+                    alpha,
+                    log_likelihood,
+                    chain_id,
+                    num_steps,
+                    burn_in,
+                    thinning,
+                    initial_state,
+                    method,
+                    proposal_std,
+                    hmc_steps,
+                    step_size,
+                    mass_diag,
+                    tune,
+                    seed,
+                    initial_target_value,
+                    beta,
+                    jitter_steps,
+                    max_tree_depth,
+                    inv_mass_matrix,
+                )
+            )
+        )
+    return results
+
+def _mcmc_single_step_cont_chunk_worker(args):
+    """
+    Chunked single-step worker for parallel production DE-MC local steps.
+    Returns `(u_next, y_next, accepted_flag, accept_prob, used_local_step)` per
+    chain so warmup Dual Averaging uses exact continuous acceptance probabilities
+    without altering `_mcmc_chain_worker`'s 3-tuple return contract.
+    """
+    prior_arg, basis_arg, alpha_arg, log_likelihood_arg, chain_specs = args
+    prior = prior_arg if prior_arg is not None else _WORKER_STATE["prior"]
+    if basis_arg is not None:
+        basis = basis_arg
+        alpha = alpha_arg
+    elif alpha_arg is None and _WORKER_STATE.get("surrogate_snapshot") is not None:
+        basis = _WORKER_STATE["surrogate_snapshot"]
+        alpha = None
+    else:
+        basis = _WORKER_STATE["basis"]
+        alpha = alpha_arg if alpha_arg is not None else _WORKER_STATE["alpha"]
+    log_likelihood = (
+        log_likelihood_arg
+        if log_likelihood_arg is not None
+        else _WORKER_STATE["log_likelihood"]
+    )
+    if hasattr(basis, "_get_eval_flow"):
+        basis._get_eval_flow(single_thread=True)
+
+    if alpha is None and hasattr(basis, "gradient"):
+
+        def _raw_surrogate_grad(u):
+            return basis.gradient(u)
+
+    elif hasattr(basis, "contract_gradient"):
+
+        def _raw_surrogate_grad(u):
+            return basis.contract_gradient(u, alpha)
+
+    else:
+
+        def _raw_surrogate_grad(u):
+            grad_phi = basis.gradient(u)
+            return np.dot(alpha, grad_phi)
+
+    def _raw_surrogate_val_and_grad(u):
+        if alpha is None and hasattr(basis, "evaluate") and hasattr(basis, "gradient"):
+            return float(basis.evaluate(u)), basis.gradient(u)
+        if hasattr(basis, "evaluate") and hasattr(basis, "contract_gradient"):
+            return float(np.dot(basis.evaluate(u), alpha)), basis.contract_gradient(
+                u, alpha
+            )
+        val_phi = basis.evaluate(u)
+        grad_phi = basis.gradient(u)
+        return float(np.dot(alpha, val_phi)), np.dot(alpha, grad_phi)
+
+    boundaries = getattr(prior, "boundaries", None)
+    results = []
+    for spec in chain_specs:
+        (
+            _chain_id,
+            _num_steps,
+            _burn_in,
+            _thinning,
+            initial_state,
+            method,
+            proposal_std,
+            hmc_steps,
+            step_size,
+            mass_diag,
+            _tune,
+            seed,
+            initial_target_value,
+            beta,
+        ) = spec[:14]
+        jitter_steps = bool(spec[14]) if len(spec) >= 15 else False
+        max_tree_depth = (
+            int(spec[15]) if len(spec) >= 16 and spec[15] is not None else 6
+        )
+        inv_mass_matrix = spec[16] if len(spec) >= 17 else None
+        beta = float(beta)
+        rng = (
+            np.random.default_rng(seed) if seed is not None else np.random.default_rng()
+        )
+        dim = len(mass_diag)
+        u_curr = initial_state.copy()
+        if initial_target_value is not None:
+            y_curr = initial_target_value
+        else:
+            y_curr = log_likelihood(prior.map_u_to_theta(u_curr))
+
+        surrogate_grad = (
+            (lambda u: beta * _raw_surrogate_grad(u))
+            if beta != 1.0
+            else _raw_surrogate_grad
+        )
+        method_lower = method.lower()
+        step_mode = method_lower
+        if method_lower == "hybrid_flow":
+            step_mode = "imh" if float(rng.uniform(0.0, 1.0)) < 0.20 else "neutra_hmc"
+
+        inner_acc_prob = None
+        if step_mode == "hmc":
+            if inv_mass_matrix is not None:
+                u_prop, K_curr, K_prop = Proposal.propose_hmc_dense(
+                    u_curr,
+                    surrogate_grad,
+                    dim,
+                    inv_mass_matrix,
+                    hmc_steps,
+                    step_size,
+                    boundaries=boundaries,
+                    rng=rng,
+                    jitter_steps=jitter_steps,
+                )
+            else:
+                u_prop, K_curr, K_prop = Proposal.propose_hmc(
+                    u_curr,
+                    surrogate_grad,
+                    dim,
+                    mass_diag,
+                    hmc_steps,
+                    step_size,
+                    boundaries=boundaries,
+                    rng=rng,
+                    jitter_steps=jitter_steps,
+                )
+            if not math.isfinite(K_prop):
+                y_prop = y_curr
+                log_alpha_mh = -np.inf
+            else:
+                y_prop = log_likelihood(prior.map_u_to_theta(u_prop))
+                log_alpha_mh = beta * (y_prop - y_curr) - (K_prop - K_curr)
+        elif step_mode == "surrogate_nuts":
+            (
+                u_prop,
+                surr_curr,
+                surr_prop,
+                mean_tree_acc,
+                _t_depth,
+                _n_leap,
+                _div,
+            ) = Proposal.propose_surrogate_nuts(
+                u_curr,
+                _raw_surrogate_val_and_grad,
+                dim,
+                mass_diag,
+                step_size,
+                max_tree_depth=max_tree_depth,
+                boundaries=boundaries,
+                beta=beta,
+                rng=rng,
+                inv_mass_matrix=inv_mass_matrix,
+            )
+            inner_acc_prob = float(mean_tree_acc)
+            if np.array_equal(u_prop, u_curr):
+                y_prop = y_curr
+                log_alpha_mh = 0.0
+            else:
+                y_prop = log_likelihood(prior.map_u_to_theta(u_prop))
+                log_alpha_mh = beta * ((y_prop - surr_prop) - (y_curr - surr_curr))
+        elif step_mode == "neutra_nuts":
+            (
+                u_prop,
+                lq_curr,
+                lq_prop,
+                lres_curr,
+                lres_prop,
+                mean_tree_acc,
+                _t_depth,
+                _n_leap,
+                _div,
+            ) = Proposal.propose_neutra_nuts(
+                u_curr,
+                basis,
+                dim,
+                mass_diag,
+                step_size,
+                max_tree_depth=max_tree_depth,
+                rng=rng,
+                inv_mass_matrix=inv_mass_matrix,
+            )
+            inner_acc_prob = float(mean_tree_acc)
+            if np.array_equal(u_prop, u_curr):
+                y_prop = y_curr
+                log_alpha_mh = 0.0
+            else:
+                y_prop = log_likelihood(prior.map_u_to_theta(u_prop))
+                log_alpha_mh = (beta * y_prop - lq_prop - lres_prop) - (
+                    beta * y_curr - lq_curr - lres_curr
+                )
+        elif step_mode == "mala":
+            u_prop, log_q_prop_curr, log_q_curr_prop = Proposal.propose_mala(
+                u_curr,
+                surrogate_grad,
+                dim,
+                proposal_std,
+                boundaries=boundaries,
+                rng=rng,
+            )
+            if np.isneginf(log_q_curr_prop):
+                y_prop = y_curr
+                log_alpha_mh = -np.inf
+            else:
+                y_prop = log_likelihood(prior.map_u_to_theta(u_prop))
+                log_alpha_mh = (
+                    beta * (y_prop - y_curr) + log_q_curr_prop - log_q_prop_curr
+                )
+        elif step_mode == "imh":
+            u_prop, lq_curr, lq_prop = Proposal.propose_imh(u_curr, basis, rng=rng)
+            y_prop = log_likelihood(prior.map_u_to_theta(u_prop))
+            log_alpha_mh = beta * (y_prop - y_curr) - (lq_prop - lq_curr)
+        elif step_mode == "neutra_hmc":
+            eff_hmc_steps = int(hmc_steps)
+            if jitter_steps and eff_hmc_steps > 1:
+                low = max(1, int(math.ceil(0.5 * eff_hmc_steps)))
+                eff_hmc_steps = int(rng.integers(low, eff_hmc_steps + 1))
+            (
+                u_prop,
+                lq_curr,
+                lq_prop,
+                lp_base_curr,
+                lp_base_prop,
+                K_curr,
+                K_prop,
+                valid,
+            ) = Proposal.propose_neutra_hmc(
+                u_curr,
+                basis,
+                dim,
+                mass_diag,
+                eff_hmc_steps,
+                step_size,
+                rng=rng,
+            )
+            if not valid:
+                y_prop = y_curr
+                log_alpha_mh = -np.inf
+            else:
+                y_prop = log_likelihood(prior.map_u_to_theta(u_prop))
+                log_alpha_mh = (
+                    beta * (y_prop - y_curr)
+                    - (lq_prop - lq_curr)
+                    + (lp_base_prop - lp_base_curr)
+                    - (K_prop - K_curr)
+                )
+        else:
+            raise ValueError(f"Unknown sampling method: {method}")
+
+        acc_prob = (
+            inner_acc_prob
+            if inner_acc_prob is not None
+            else _mh_accept_prob(log_alpha_mh)
+        )
+        accepted = False
+        if np.log(rng.uniform(0.0, 1.0)) < log_alpha_mh:
+            u_curr = u_prop
+            y_curr = y_prop
+            accepted = True
+
+        results.append(
+            (u_curr, y_curr, 1.0 if accepted else 0.0, acc_prob, step_mode != "imh")
+        )
+    return results
+
+def _indexed_mcmc_chain_worker(args):
+    """Run an MCMC chain and return `(chain_id, result)` for unordered dispatch."""
+    return args[4], _mcmc_chain_worker(args)
+
+def _mcmc_chain_worker(args):
+    """
+    Worker function to run a single independent MCMC chain.
+    """
+    initial_target_value = None
+    beta = 1.0
+    jitter_steps = False
+    max_tree_depth = 6
+    inv_mass_matrix = None
+    if len(args) >= 18:
+        (
+            prior,
+            basis,
+            alpha,
+            log_likelihood,
+            chain_id,
+            num_steps,
+            burn_in,
+            thinning,
+            initial_state,
+            method,
+            proposal_std,
+            hmc_steps,
+            step_size,
+            mass_diag,
+            tune,
+            seed,
+            initial_target_value,
+            beta,
+        ) = args[:18]
+        beta = float(beta)
+        if len(args) >= 19:
+            jitter_steps = bool(args[18])
+        if len(args) >= 20 and args[19] is not None:
+            max_tree_depth = int(args[19])
+        if len(args) >= 21:
+            inv_mass_matrix = args[20]
+    elif len(args) == 17:
+        (
+            prior,
+            basis,
+            alpha,
+            log_likelihood,
+            chain_id,
+            num_steps,
+            burn_in,
+            thinning,
+            initial_state,
+            method,
+            proposal_std,
+            hmc_steps,
+            step_size,
+            mass_diag,
+            tune,
+            seed,
+            initial_target_value,
+        ) = args
+    else:
+        (
+            prior,
+            basis,
+            alpha,
+            log_likelihood,
+            chain_id,
+            num_steps,
+            burn_in,
+            thinning,
+            initial_state,
+            method,
+            proposal_std,
+            hmc_steps,
+            step_size,
+            mass_diag,
+            tune,
+            seed,
+        ) = args
+
+    # Resolve cached worker-state references when initialized by Sampler.parallel_pool
+    if prior is None:
+        prior = _WORKER_STATE["prior"]
+    if log_likelihood is None:
+        log_likelihood = _WORKER_STATE["log_likelihood"]
+    if basis is None:
+        if alpha is None and _WORKER_STATE.get("surrogate_snapshot") is not None:
+            basis = _WORKER_STATE["surrogate_snapshot"]
+        else:
+            basis = _WORKER_STATE["basis"]
+            if alpha is None:
+                alpha = _WORKER_STATE["alpha"]
+
+    # Ensure worker process flow snapshots run single-threaded
+    if hasattr(basis, "_get_eval_flow"):
+        basis._get_eval_flow(single_thread=True)
+
+    # Use an isolated local RNG for each chain so global np.random state is untouched
+    rng = np.random.default_rng(seed) if seed is not None else np.random.default_rng()
+
+    dim = len(mass_diag)
+    u_curr = initial_state.copy()
+
+    # Map u to physical space and evaluate target
+    if initial_target_value is not None:
+        y_curr = initial_target_value
+    else:
+        theta_curr = prior.map_u_to_theta(u_curr)
+        y_curr = log_likelihood(theta_curr)
+
+    # Freeze surrogate gradient function using snapshot basis/alpha or snapshot object
+    if alpha is None and hasattr(basis, "gradient"):
+
+        def _raw_surrogate_grad(u):
+            return basis.gradient(u)
+
+        def _raw_surrogate_val_and_grad(u):
+            return float(basis.evaluate(u)), basis.gradient(u)
+
+    elif hasattr(basis, "contract_gradient"):
+
+        def _raw_surrogate_grad(u):
+            return basis.contract_gradient(u, alpha)
+
+        def _raw_surrogate_val_and_grad(u):
+            return float(np.dot(basis.evaluate(u), alpha)), basis.contract_gradient(
+                u, alpha
+            )
+
+    else:
+
+        def _raw_surrogate_grad(u):
+            grad_phi = basis.gradient(u)
+            return np.dot(alpha, grad_phi)
+
+        def _raw_surrogate_val_and_grad(u):
+            return float(np.dot(basis.evaluate(u), alpha)), np.dot(
+                alpha, basis.gradient(u)
+            )
+
+    if beta != 1.0:
+
+        def surrogate_grad(u):
+            return beta * _raw_surrogate_grad(u)
+
+    else:
+        surrogate_grad = _raw_surrogate_grad
+
+    method_lower = method.lower()
+    if method_lower in ("surrogate_nuts", "neutra_nuts"):
+        target_accept = 0.80
+    elif method_lower == "mala":
+        target_accept = 0.50
+    else:
+        target_accept = 0.65
+    boundaries = getattr(prior, "boundaries", None)
+
+    # Storage
+    total_samples = num_steps
+    samples = []
+    target_values = []
+
+    # We will run burn_in + total_samples * thinning total steps
+    warmup_steps = burn_in
+    production_steps = total_samples * thinning
+    total_steps = warmup_steps + production_steps
+
+    acceptances = 0
+    da_adapter = None
+    if tune and warmup_steps > 0 and method_lower != "imh":
+        init_sz = proposal_std if method_lower == "mala" else step_size
+        da_adapter = DualAveragingAdapter(init_sz, target_accept=target_accept)
+
+    for step in range(total_steps):
+        is_warmup = step < warmup_steps
+        step_mode = method_lower
+        if method_lower == "hybrid_flow":
+            step_mode = "imh" if float(rng.uniform(0.0, 1.0)) < 0.20 else "neutra_hmc"
+
+        # Proposal
+        inner_acc_prob = None
+        if step_mode == "hmc":
+            if inv_mass_matrix is not None:
+                u_prop, K_curr, K_prop = Proposal.propose_hmc_dense(
+                    u_curr,
+                    surrogate_grad,
+                    dim,
+                    inv_mass_matrix,
+                    hmc_steps,
+                    step_size,
+                    boundaries=boundaries,
+                    rng=rng,
+                    jitter_steps=jitter_steps,
+                )
+            else:
+                u_prop, K_curr, K_prop = Proposal.propose_hmc(
+                    u_curr,
+                    surrogate_grad,
+                    dim,
+                    mass_diag,
+                    hmc_steps,
+                    step_size,
+                    boundaries=boundaries,
+                    rng=rng,
+                    jitter_steps=jitter_steps,
+                )
+            if not math.isfinite(K_prop):
+                y_prop = y_curr
+                log_alpha_mh = -np.inf
+            else:
+                theta_prop = prior.map_u_to_theta(u_prop)
+                y_prop = log_likelihood(theta_prop)
+                log_alpha_mh = beta * (y_prop - y_curr) - (K_prop - K_curr)
+
+        elif step_mode == "surrogate_nuts":
+            (
+                u_prop,
+                surr_curr,
+                surr_prop,
+                mean_tree_acc,
+                _t_depth,
+                _n_leap,
+                _div,
+            ) = Proposal.propose_surrogate_nuts(
+                u_curr,
+                _raw_surrogate_val_and_grad,
+                dim,
+                mass_diag,
+                step_size,
+                max_tree_depth=max_tree_depth,
+                boundaries=boundaries,
+                beta=beta,
+                rng=rng,
+                inv_mass_matrix=inv_mass_matrix,
+            )
+            inner_acc_prob = float(mean_tree_acc)
+            if np.array_equal(u_prop, u_curr):
+                y_prop = y_curr
+                log_alpha_mh = 0.0
+            else:
+                theta_prop = prior.map_u_to_theta(u_prop)
+                y_prop = log_likelihood(theta_prop)
+                log_alpha_mh = beta * ((y_prop - surr_prop) - (y_curr - surr_curr))
+
+        elif step_mode == "neutra_nuts":
+            (
+                u_prop,
+                lq_curr,
+                lq_prop,
+                lres_curr,
+                lres_prop,
+                mean_tree_acc,
+                _t_depth,
+                _n_leap,
+                _div,
+            ) = Proposal.propose_neutra_nuts(
+                u_curr,
+                basis,
+                dim,
+                mass_diag,
+                step_size,
+                max_tree_depth=max_tree_depth,
+                rng=rng,
+                inv_mass_matrix=inv_mass_matrix,
+            )
+            inner_acc_prob = float(mean_tree_acc)
+            if np.array_equal(u_prop, u_curr):
+                y_prop = y_curr
+                log_alpha_mh = 0.0
+            else:
+                theta_prop = prior.map_u_to_theta(u_prop)
+                y_prop = log_likelihood(theta_prop)
+                log_alpha_mh = (beta * y_prop - lq_prop - lres_prop) - (
+                    beta * y_curr - lq_curr - lres_curr
+                )
+
+        elif step_mode == "mala":
+            u_prop, log_q_prop_curr, log_q_curr_prop = Proposal.propose_mala(
+                u_curr,
+                surrogate_grad,
+                dim,
+                proposal_std,
+                boundaries=boundaries,
+                rng=rng,
+            )
+            if np.isneginf(log_q_curr_prop):
+                y_prop = y_curr
+                log_alpha_mh = -np.inf
+            else:
+                theta_prop = prior.map_u_to_theta(u_prop)
+                y_prop = log_likelihood(theta_prop)
+                log_alpha_mh = (
+                    beta * (y_prop - y_curr) + log_q_curr_prop - log_q_prop_curr
+                )
+
+        elif step_mode == "imh":
+            u_prop, lq_curr, lq_prop = Proposal.propose_imh(u_curr, basis, rng=rng)
+            theta_prop = prior.map_u_to_theta(u_prop)
+            y_prop = log_likelihood(theta_prop)
+            log_alpha_mh = beta * (y_prop - y_curr) - (lq_prop - lq_curr)
+
+        elif step_mode == "neutra_hmc":
+            eff_hmc_steps = int(hmc_steps)
+            if jitter_steps and eff_hmc_steps > 1:
+                low = max(1, int(math.ceil(0.5 * eff_hmc_steps)))
+                eff_hmc_steps = int(rng.integers(low, eff_hmc_steps + 1))
+            (
+                u_prop,
+                lq_curr,
+                lq_prop,
+                lp_base_curr,
+                lp_base_prop,
+                K_curr,
+                K_prop,
+                valid,
+            ) = Proposal.propose_neutra_hmc(
+                u_curr,
+                basis,
+                dim,
+                mass_diag,
+                eff_hmc_steps,
+                step_size,
+                rng=rng,
+            )
+            if not valid:
+                y_prop = y_curr
+                log_alpha_mh = -np.inf
+            else:
+                theta_prop = prior.map_u_to_theta(u_prop)
+                y_prop = log_likelihood(theta_prop)
+                log_alpha_mh = (
+                    beta * (y_prop - y_curr)
+                    - (lq_prop - lq_curr)
+                    + (lp_base_prop - lp_base_curr)
+                    - (K_prop - K_curr)
+                )
+        else:
+            raise ValueError(f"Unknown sampling method: {method}")
+
+        # MH Correction
+        if np.log(rng.uniform(0.0, 1.0)) < log_alpha_mh:
+            u_curr = u_prop
+            y_curr = y_prop
+            if not is_warmup:
+                acceptances += 1
+
+        # Per-step continuous Nesterov Dual Averaging during warmup (skip IMH steps)
+        if is_warmup and da_adapter is not None:
+            if step_mode != "imh":
+                da_stat = (
+                    inner_acc_prob
+                    if inner_acc_prob is not None
+                    else _mh_accept_prob(log_alpha_mh)
+                )
+                new_sz = da_adapter.update(da_stat)
+                if method_lower in (
+                    "hmc",
+                    "neutra_hmc",
+                    "hybrid_flow",
+                    "surrogate_nuts",
+                    "neutra_nuts",
+                ):
+                    step_size = new_sz
+                elif method_lower == "mala":
+                    proposal_std = new_sz
+            if step == warmup_steps - 1 and da_adapter.m > 0:
+                locked_sz = da_adapter.final_step_size()
+                if method_lower in (
+                    "hmc",
+                    "neutra_hmc",
+                    "hybrid_flow",
+                    "surrogate_nuts",
+                    "neutra_nuts",
+                ):
+                    step_size = locked_sz
+                elif method_lower == "mala":
+                    proposal_std = locked_sz
+
+        # Save production samples
+        if not is_warmup:
+            prod_step = step - warmup_steps
+            if prod_step % thinning == 0:
+                samples.append(u_curr.copy())
+                target_values.append(y_curr)
+
+    samples = np.array(samples)
+    target_values = np.array(target_values)
+    final_accept_rate = acceptances / production_steps if production_steps > 0 else 1.0
+
+    return samples, target_values, final_accept_rate

@@ -21,6 +21,7 @@ def _apply_soft_floor_and_weights(
     soft_scale=1.0,
     bulk_weight_gamma=0.0,
     bulk_weight_floor=0.1,
+    return_info=False,
 ):
     """
     Apply an optional C^infinity soft lower floor and mild bulk-emphasizing
@@ -32,7 +33,11 @@ def _apply_soft_floor_and_weights(
     """
     y = np.asarray(target_vals, dtype=float)
     w = None if weights is None else np.asarray(weights, dtype=float).copy()
+    floor_active = False
+    y_floor_val = None
     if len(y) == 0:
+        if return_info:
+            return y, w, {"soft_floor_active": False, "y_floor": None}
         return y, w
 
     y_eff = y
@@ -42,6 +47,8 @@ def _apply_soft_floor_and_weights(
         y_min = float(np.min(y))
         if clip_r > 0.0 and (y_max - y_min) > clip_r:
             y_floor = y_max - clip_r
+            y_floor_val = float(y_floor)
+            floor_active = True
             s = max(float(soft_scale), 1e-6)
             # Smooth C^infty lower floor approximating max(y, y_floor):
             #   y >> y_floor -> y,   y << y_floor -> y_floor.
@@ -56,6 +63,8 @@ def _apply_soft_floor_and_weights(
         )
         w = bw if w is None else (w * bw)
 
+    if return_info:
+        return y_eff, w, {"soft_floor_active": floor_active, "y_floor": y_floor_val}
     return y_eff, w
 
 
@@ -188,6 +197,20 @@ class Surrogate(BaseSurrogate):
         self.dimension = basis.dimension
         self.J = len(basis.multi_indices)
         self.alpha = np.zeros(self.J, dtype=float)
+        self._last_max_surr_val = None
+        self._last_soft_floor_active = False
+        self._last_y_floor = None
+
+    def _record_max_surr_val(self, vals):
+        """Track maximum surrogate value observed on integration nodes (0 extra evals)."""
+        arr = np.asarray(vals, dtype=float)
+        finite = arr[np.isfinite(arr)]
+        if finite.size == 0:
+            return
+        cur_max = float(np.max(finite))
+        prev = getattr(self, "_last_max_surr_val", None)
+        if prev is None or cur_max > prev:
+            self._last_max_surr_val = cur_max
 
     def fit_initial(self, u_points, target_vals, pool=None):
         """Initial k=0 L2 projection onto the basis."""
@@ -538,14 +561,17 @@ class Surrogate(BaseSurrogate):
         if weights is not None and len(weights) != M:
             raise ValueError("Size of weights must match the number of points.")
 
-        y_eff, w_eff = _apply_soft_floor_and_weights(
+        y_eff, w_eff, sf_info = _apply_soft_floor_and_weights(
             target_vals,
             weights=weights,
             clip_range=clip_range,
             soft_scale=soft_scale,
             bulk_weight_gamma=bulk_weight_gamma,
             bulk_weight_floor=bulk_weight_floor,
+            return_info=True,
         )
+        self._last_soft_floor_active = bool(sf_info["soft_floor_active"])
+        self._last_y_floor = sf_info["y_floor"]
 
         Phi = self.basis.evaluate(u_points, pool=pool)  # Shape (M, J)
         G = self.basis.get_gram_matrix()
@@ -628,14 +654,17 @@ class Surrogate(BaseSurrogate):
         if len(target_vals) != M:
             raise ValueError("Size of target_vals must match the number of points.")
 
-        y_eff, w_eff = _apply_soft_floor_and_weights(
+        y_eff, w_eff, sf_info = _apply_soft_floor_and_weights(
             target_vals,
             weights=weights,
             clip_range=clip_range,
             soft_scale=soft_scale,
             bulk_weight_gamma=bulk_weight_gamma,
             bulk_weight_floor=bulk_weight_floor,
+            return_info=True,
         )
+        self._last_soft_floor_active = bool(sf_info["soft_floor_active"])
+        self._last_y_floor = sf_info["y_floor"]
 
         Phi = self.basis.evaluate(u_points, pool=pool)
         G = self.basis.get_gram_matrix()
@@ -942,6 +971,7 @@ class Surrogate(BaseSurrogate):
 
         if d == 1:
             y = self.evaluate(nodes_1d[:, np.newaxis])
+            self._record_max_surr_val(y)
             return float(logsumexp(y + np.log(weights_1d)))
 
         grids = np.meshgrid(*([nodes_1d] * d), indexing="ij")
@@ -953,6 +983,7 @@ class Surrogate(BaseSurrogate):
             wts *= wg.ravel()
 
         y = self.evaluate(pts)
+        self._record_max_surr_val(y)
         return float(logsumexp(y + np.log(wts)))
 
     def _compute_log_evidence_sparse_grid(self, level=None):
@@ -974,6 +1005,7 @@ class Surrogate(BaseSurrogate):
 
         pts, wts = _build_smolyak_grid(d, level)
         y = self.evaluate(pts)
+        self._record_max_surr_val(y)
         shift = float(np.max(y))
         signed_sum = float(np.sum(wts * np.exp(y - shift)))
         if signed_sum <= 1e-14 or not np.isfinite(signed_sum):
@@ -1138,6 +1170,7 @@ class Surrogate(BaseSurrogate):
             rem = n_tot - n_unif
             if rem <= 0:
                 y_u = self.evaluate(u_sobol)
+                self._record_max_surr_val(y_u)
                 return float(logsumexp(y_u) - np.log(n_tot))
 
             pts_list = [u_sobol[:n_unif]]
@@ -1178,6 +1211,7 @@ class Surrogate(BaseSurrogate):
 
             log_q = logsumexp(np.stack(log_q_terms, axis=0), axis=0)
             y_in = self.evaluate(pts_in)
+            self._record_max_surr_val(y_in)
             return float(logsumexp(y_in - log_q) - np.log(n_eval))
 
         if not return_err:
@@ -1641,6 +1675,7 @@ class Surrogate(BaseSurrogate):
                 )
 
             y_vals = self.evaluate(pts_full)
+            self._record_max_surr_val(y_vals)
             return float(logsumexp(y_vals - log_q) - math.log(n_tot))
 
         if not return_err:
@@ -1676,6 +1711,7 @@ class Surrogate(BaseSurrogate):
             sampler = qmc.Sobol(d=self.dimension, scramble=False)
             pts = sampler.random_base2(m=m)
             y = self.evaluate(pts)
+            self._record_max_surr_val(y)
             return float(logsumexp(y) - np.log(len(y)))
 
         R = max(2, int(n_qmc_replicates))
@@ -1686,6 +1722,7 @@ class Surrogate(BaseSurrogate):
                 d=self.dimension, scramble=True, seed=int(qmc_seed) + r
             ).random_base2(m=m_rep)
             y = self.evaluate(pts)
+            self._record_max_surr_val(y)
             rep_logz[r] = float(logsumexp(y) - np.log(len(y)))
         log_z = float(logsumexp(rep_logz) - np.log(R))
         log_z_err = float(np.std(rep_logz, ddof=1) / np.sqrt(R))
@@ -1794,8 +1831,10 @@ class Surrogate(BaseSurrogate):
             return (float(val), float(err)) if return_err else float(val)
 
         if self.alpha is None or len(self.alpha) == 0:
+            self._last_max_surr_val = None
             return _wrap(0.0, 0.0)
 
+        self._last_max_surr_val = None
         method_lower = method.lower()
         if method_lower == "geometric":
             return _wrap(self._compute_log_evidence_geometric(), 0.0)
@@ -2067,6 +2106,23 @@ class _MultiFidelitySurrogate(BaseSurrogate):
     @property
     def J(self):
         return int(self.base_surrogate.J)
+
+    @property
+    def _last_max_surr_val(self):
+        return getattr(self.base_surrogate, "_last_max_surr_val", None)
+
+    @_last_max_surr_val.setter
+    def _last_max_surr_val(self, val):
+        if hasattr(self.base_surrogate, "_last_max_surr_val"):
+            self.base_surrogate._last_max_surr_val = val
+
+    @property
+    def _last_soft_floor_active(self):
+        return bool(getattr(self.base_surrogate, "_last_soft_floor_active", False))
+
+    @property
+    def _last_y_floor(self):
+        return getattr(self.base_surrogate, "_last_y_floor", None)
 
     def fit_initial(self, u_points, target_vals, pool=None, **kwargs):
         self._record_fit_u(u_points)

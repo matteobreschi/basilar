@@ -40,14 +40,14 @@ flowchart TD
     subgraph PHASE2["Phase 2: Dynamic Adaptation Loop (k = 1 .. max_iters)"]
         P2_DISPATCH{"Execution Mode\n(beta_k ramp if tempering_iters > 0)"}
         P2_DEMC["DE-MC Global Mode Jump\nSampler._de_mc_step (prob=de_jump_prob)\ngamma in {2.38/sqrt(2d), 1.0}"]
-        P2_POOL["_mcmc_adaptation_chunk_worker\n(MPICommPool or multiprocessing Pool)"]
+        P2_POOL["_mcmc_adaptation_chunk_worker\n(parallel.py: MPICommPool or multiprocessing Pool)"]
         P2_BATCH["Batched Serial Flow\nProposal.propose_*_batched"]
-        P2_SER["Serial Loop\n_mcmc_chain_worker"]
+        P2_SER["Serial Loop\n_mcmc_chain_worker (parallel.py)"]
 
         P2_PROP["Proposal Kernels (proposal.py)\n- hmc: boundary_reflecting_leapfrog (diag) | dense_boundary_reflecting_leapfrog (dense, M^-1-orthogonal)\n- surrogate_nuts / neutra_nuts: Betancourt (2017) multinomial NUTS + exact outer residual MH (<=1 eval/step)\n- mala: drift + wrapped/reflective check\n- imh: FlowSurrogate.sample_and_log_prob\n- neutra_hmc: leapfrog in latent z_unc\n- hybrid_flow: 20% imh + 80% neutra_hmc\n+ Exact MH acceptance against log_likelihood(Prior.map_u_to_theta(u'))"]
 
         P2_UNIF{"resample_uniform?"}
-        P2_PRUNE["Draw uniform or epistemic active anchors -> evaluate -> Sampler._prune_uniform_pool\nuniform | epistemic (20% defense + leverage/uncertainty) ; hybrid | leverage | fifo | unbounded"]
+        P2_PRUNE["Draw uniform or epistemic active anchors -> evaluate -> Sampler._prune_uniform_pool (adaptation.py)\nuniform | epistemic (20% defense + leverage/uncertainty) ; hybrid | leverage | fifo | unbounded"]
         P2_COMB["U_combined = vstack(U_init, U), y_combined = concat(y_init, y)"]
 
         P2_SUB{"adapt_subspace & interval?"}
@@ -91,7 +91,7 @@ flowchart TD
         P3_INIT["Init n_chains states:\ninitial_state | warm-start from history[-1] | uniform"]
         P3_SNAP["Freeze surrogate snapshot:\n(basis, alpha) or FlowSurrogate.get_snapshot()\noptional assess_multimodality() -> prod p_DE in [0.10, 0.35]"]
         P3_WORK["Run chains (independent or lock-step DE-MC if de_jump_prob > 0/'auto')\nvia MPICommPool | Pool.imap_unordered | lock-step batched serial basis (vectorized=True)\n- burn_in + per-step continuous Dual Averaging (tune=True)\n- thinning + optional jitter_steps"]
-        P3_DIAG["utils.mcmc_diagnostics (R-hat, Split R-hat, ESS, Bulk/Tail ESS, IACT)\n_maybe_save_production_artifacts (postprocessing / plots)"]
+        P3_DIAG["utils.mcmc_diagnostics (R-hat, Split R-hat, ESS, Bulk/Tail ESS, IACT)\n_maybe_save_production_artifacts (postprocessing.py)"]
         P3_OUT["Return (samples, target_values)"]
 
         P3_INIT --> P3_SNAP --> P3_WORK --> P3_DIAG --> P3_OUT
@@ -99,7 +99,7 @@ flowchart TD
 
     CHECK_PROD -- "No (pass tuned_step_size / tuned_proposal_std)" --> P3_INIT
 
-    subgraph PHASE4["Phase 4: Evidence Estimation in Sampler.estimate_evidence"]
+    subgraph PHASE4["Phase 4: Evidence Estimation in Sampler.estimate_evidence (evidence.py)"]
         P4_IN["Input: production (samples, target_values) or history[-1]"]
         P4_SURR["surrogate.compute_log_evidence(method, return_err=True)\nauto -> exact | quadrature | sparse_grid | laplace_mc | mc | active_subspace\n(Owen-scrambled Sobol replicates -> log_z_surrogate_err)"]
         P4_METHOD{"Debiasing Method"}

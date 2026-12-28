@@ -1,4 +1,5 @@
 import math
+import warnings
 import numpy as np
 
 def closure(x):
@@ -225,6 +226,7 @@ def gelman_rubin(chains):
     """
     chains = np.asarray(chains, dtype=float)
     if chains.ndim == 2:
+        _warn_if_flattened_2d(chains, "mcmc_diagnostics")
         chains = chains[..., np.newaxis]
     elif chains.ndim < 2:
         raise ValueError("chains must have at least 2 dimensions (M, N).")
@@ -268,6 +270,7 @@ def effective_sample_size(chains):
     """
     chains = np.asarray(chains, dtype=float)
     if chains.ndim == 2:
+        _warn_if_flattened_2d(chains, "mcmc_diagnostics")
         chains = chains[..., np.newaxis]
     elif chains.ndim < 2:
         raise ValueError("chains must have at least 2 dimensions (M, N).")
@@ -287,6 +290,18 @@ def effective_sample_size(chains):
     return ess
 
 
+def _warn_if_flattened_2d(arr, func_name):
+    """Warn when a 2D array looks like flattened (n_samples, dim) rather than (n_chains, n_steps)."""
+    if arr.ndim == 2 and arr.shape[0] > 4 * arr.shape[1] and arr.shape[1] <= 32:
+        warnings.warn(
+            f"{func_name} received a 2D array of shape {arr.shape}, which is interpreted as "
+            f"M={arr.shape[0]} chains of length N={arr.shape[1]} in D=1. If this is a flattened "
+            "(n_samples, dim) array, pass return_chains=True to sample_production().",
+            UserWarning,
+            stacklevel=3,
+        )
+
+
 def _split_chains(chains):
     """
     Split MCMC chains (M, N, D) into two halves (2*M, N//2, D), dropping the
@@ -294,6 +309,7 @@ def _split_chains(chains):
     """
     arr = np.asarray(chains, dtype=float)
     if arr.ndim == 2:
+        _warn_if_flattened_2d(arr, "_split_chains")
         arr = arr[..., np.newaxis]
     elif arr.ndim != 3:
         raise ValueError("chains must have shape (M, N) or (M, N, D).")
@@ -359,14 +375,16 @@ def _split_chain_ess_1d(split_2d):
     if not np.isfinite(var_plus) or var_plus <= 1e-15:
         return S
 
-    # Mean autocovariance at each lag via FFT (biased by 1/n_s, matching Vehtari 2021)
+    # Mean autocovariance at each lag via FFT, aligned with unbiased chain_vars
+    # (ddof=1) so acov_mean[0] == W identically for all n_s >= 4 (Vehtari et al., 2021).
     acov_mean = np.zeros(n_s, dtype=float)
     n_fft = 1 << int(np.ceil(np.log2(2 * n_s)))
     for m in range(m_s):
         x = split_2d[m] - chain_means[m]
         f = np.fft.rfft(x, n=n_fft)
         ac = np.fft.irfft(f * np.conjugate(f), n=n_fft)[:n_s]
-        acov_mean += ac / float(n_s)
+        if ac[0] > 0.0 and chain_vars[m] > 0.0:
+            acov_mean += ac * (chain_vars[m] / ac[0])
     acov_mean /= float(m_s)
 
     rho_hat = 1.0 - (W - acov_mean) / var_plus
@@ -379,9 +397,11 @@ def _split_chain_ess_1d(split_2d):
 
     pair_sums = []
     prev_pair = np.inf
+    k_stop = max_pairs
     for k in range(max_pairs):
         p_sum = float(rho_hat[2 * k] + rho_hat[2 * k + 1])
         if p_sum <= 0.0:
+            k_stop = k
             break
         p_sum = min(p_sum, prev_pair)
         prev_pair = p_sum
@@ -391,6 +411,9 @@ def _split_chain_ess_1d(split_2d):
         tau = 1.0
     else:
         tau = -1.0 + 2.0 * float(sum(pair_sums))
+        # Terminal lag correction (Vehtari et al., 2021, Eq. 11)
+        if 2 * k_stop < n_s and rho_hat[2 * k_stop] > 0.0:
+            tau += float(rho_hat[2 * k_stop])
     tau = max(tau, 1.0 / math.log10(max(S, 10.0)))
     ess = S / tau
     return float(np.clip(ess, 1.0, S * math.log10(max(S, 10.0))))
@@ -468,6 +491,7 @@ def mcmc_diagnostics(chains):
     """
     chains = np.asarray(chains, dtype=float)
     if chains.ndim == 2:
+        _warn_if_flattened_2d(chains, "mcmc_diagnostics")
         chains = chains[..., np.newaxis]
     M, N, D = chains.shape
 
