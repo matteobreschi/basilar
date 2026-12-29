@@ -8,7 +8,7 @@ dynamic = ["version"]
 authors = [
     { name = "Matteo Breschi", email = "matteo.breschi@yahoo.it" }
 ]
-description = "Bayesian-Aitchisonian Sampler and Integrator with Log-surrogate Adaptive Regression"
+description = "Bayesian Adaptive Sampling and Integration via Log-space Aitchison Representations"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]

@@ -1,5 +1,5 @@
 """
-BASILAR: Bayesian-Aitchisonian Sampler and Integrator with Log-surrogate Adaptive Regression.
+BASILAR: Bayesian Adaptive Sampling and Integration via Log-space Aitchison Representations.
 
 A Python package implementing adaptive orthogonal basis surrogate models, 
 Aitchison log-ratio transformations for compositional data, prior transformations, 

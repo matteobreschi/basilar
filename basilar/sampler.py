@@ -69,7 +69,7 @@ from .evidence import (
 
 class Sampler:
     """
-    BASILAR (Bayesian-Aitchisonian Sampler and Integrator with Log-surrogate Adaptive Regression)
+    BASILAR (Bayesian Adaptive Sampling and Integration via Log-space Aitchison Representations)
     for exact sampling from target log-likelihoods on [0, 1]^N using adaptive orthogonal basis surrogates.
     """
 
@@ -981,7 +981,7 @@ class Sampler:
         loo_overfit_guard=True,
     ):
         """
-        Run the BASILAR (Bayesian-Aitchisonian Sampler and Integrator with Log-surrogate Adaptive Regression) algorithm with dynamic adaptation.
+        Run the BASILAR (Bayesian Adaptive Sampling and Integration via Log-space Aitchison Representations) algorithm with dynamic adaptation.
 
         Parameters:
             num_samples (int): Number of points in the sample pool (N).
@@ -2929,7 +2929,7 @@ class Sampler:
         loo_overfit_guard=True,
     ):
         """
-        Unified entry point for the BASILAR (Bayesian-Aitchisonian Sampler and Integrator with Log-surrogate Adaptive Regression).
+        Unified entry point for the BASILAR (Bayesian Adaptive Sampling and Integration via Log-space Aitchison Representations).
 
         This method integrates the entire adaptive MCMC workflow:
         1. Runs the dynamic adaptation loop to fit the surrogate basis and tune the proposal parameters.
